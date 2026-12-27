@@ -244,7 +244,7 @@ unevaluable.
 
 ## Known Limitations
 
-- Without an external LLM API key (`OPENAI_API_KEY`), Genie runs in deterministic tool-calling mode (`LLM_PROVIDER=deterministic`), which is fast and 100% reproducible on structured ordering requests while complex free-form phrasing benefits from enabling `OPENAI_API_KEY`.
+- Without an external LLM API key (OPENAI_API_KEY), Genie runs in deterministic tool-calling mode (LLM_PROVIDER=deterministic), which provides fast, reproducible tool-calling behavior for structured ordering requests. Complex or ambiguous requests may require clarification or an external LLM provider.
 - Anthropic/Gemini API adapters can be added alongside OpenAI in `backend/agent.py`; currently live LLM tool-calling uses the OpenAI-compatible client (`OPENAI_API_KEY` + optional `OPENAI_BASE_URL`), with automatic fallback to the deterministic engine if unavailable.
 - Local SQLite uses city-center coordinate approximations when a user has not supplied custom `lat`/`lng` coordinates.
 
@@ -252,29 +252,18 @@ unevaluable.
 
 ### Optional features
 
-- **Preference memory** uses the current user's non-cancelled order history to
-  resolve requests such as “order my usual from …”. Frequency is counted by
-  dish and restaurant across orders. Ties or missing history prompt for a dish.
-  The selected catalogue item still goes through the existing cart and preview
-  flow.
-- **Hinglish** supports a limited set of Roman Hindi food expressions such as
-  `mujhe`, `dikhao`, `order karo`, `teekha` and `bina moongfali`. Unsupported
+- **Preference memory** uses the current user's non-cancelled order history to resolve requests such as “order my usual from …”. Frequency is counted by
+  dish and restaurant across orders. Ties or missing history prompt for a dish. The selected catalogue item still goes through the existing cart and preview flow.
+- **Hinglish** supports a limited set of Roman Hindi food expressions such as `mujhe`, `dikhao`, `order karo`, `teekha` and `bina moongfali`. Unsupported
   `bina` exclusions prompt for clarification.
-- **Meal suggestions** use Indian local time (UTC+05:30) for breakfast, lunch,
-  snacks and dinner. Meal categories are inferred from catalogue dish names.
-- **Voice controls** use browser speech recognition to fill the editable chat
-  input and speech synthesis to read the last reply on request. Dictation does
-  not submit automatically. Recognition requires browser support and microphone
-  permission and may use a browser-provided online speech service. Unsupported
-  browsers or denied permissions fall back to typing. Speech voices and language
-  accuracy depend on the browser and device. Actual microphone capture and
-  playback were not verified interactively.
-- **Live order updates** poll the existing order endpoint every five seconds
-  for the active order and show status changes in the chat UI. These notices
-  are temporary. Tracking uses polling instead of a new SSE or WebSocket
-  subscription.
-- **Streaming and tool trace** use the existing chat event stream for tool-call
-  events, reply chunks and the final response. The UI displays the tool trace.
+- **Meal suggestions** use Indian local time (UTC+05:30) for breakfast, lunch, snacks and dinner. Meal categories are inferred from catalogue dish names.
+- **Voice controls** use browser speech recognition to fill the editable chat input and speech synthesis to read the last reply on request. Dictation does
+  not submit automatically. Recognition requires browser support and microphone permission and may use a browser-provided online speech service. Unsupported
+  browsers or denied permissions fall back to typing. Speech voices and language accuracy depend on the browser and device. Microphone input and speech playback
+  were manually tested in the browser. Recognition requires browser support and microphone permission.
+- **Live order updates** poll the existing order endpoint every five seconds for the active order and show status changes in the chat UI. These notices
+  are temporary. Tracking uses polling instead of a new SSE or WebSocket subscription.
+- **Streaming and tool trace** use the existing chat event stream for tool-call events, reply chunks and the final response. The UI displays the tool trace.
   The backend currently computes the response before emitting these events.
 - **Weather suggestions and group ordering** are deferred.
 
@@ -303,6 +292,7 @@ AI assistance was used as a development aid. The project was reviewed and tested
 
 ## Latest Verification
 
-See the test commands above for the automated suite.
-The original 40-case evaluation recorded 34/40 successful cases (85%) with zero constraint violations. A separate 16-case supplemental evaluation recorded 16/16 successful cases with zero constraint violations. These are separate evaluation sets.
+The latest recorded backend functional test run reported 109 passed and 5 deselected. The five deselected tests cover signup/login and evaluation tokens, confirmation security and user isolation, MCP Streamable HTTP discovery and end-to-end execution, multi-turn prompt injection and confirmation, and restaurant-data prompt injection resistance. These five tests were not verified in that run.
+
+The original 40-case evaluation recorded 34/40 successful cases (85%) with zero recorded constraint violations. A separate 16-case supplemental evaluation recorded 16/16 successful cases with zero recorded constraint violations. These are separate evaluation sets.
 
