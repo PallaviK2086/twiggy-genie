@@ -198,11 +198,33 @@ Outputs:
 - Machine-readable results: [evals/results.json](./evals/results.json)
 - Readable summary report: [evals/REPORT.md](./evals/REPORT.md)
 
-Observed run across all **40/40** sample intents (`deterministic` mode, no external LLM API key configured):
-- **Task Success Rate:** `100.0%` (`40/40`)
-- **Constraint Violation Count:** `0` (`0` allergen, `0` diet, `0` budget, `0` incorrect order placements)
-- **Average Tool Calls:** `4.8`
-- **Average Latency:** `90.15 ms`
+Latest saved evaluation (deterministic):
+
+- Cases: 40; distinct request texts: 13
+- Task success: 72.5% (29/40)
+- Constraint violations: 0
+- Unevaluable cases: 8
+- Average MCP tool calls: 2.88
+- Average latency: 112.76 ms
+- LLM API cost (USD): $0.00
+
+Run from the project root with the isolated evaluation database:
+
+~~~powershell
+$env:LLM_PROVIDER = "deterministic"
+$env:DATABASE_URL = "sqlite:///./evals/eval_twiggy.db"
+.\.venv\Scripts\python.exe evals/run_evals.py
+~~~
+
+The runner recreates only the evaluation database and overwrites the JSON and
+Markdown reports. Deterministic runs incur no LLM API cost. Real-LLM runs require
+provider usage and matching pricing to estimate cost. For OpenAI, set
+`EVAL_PRICING_MODEL` to the returned model name and
+`EVAL_INPUT_USD_PER_MILLION` and `EVAL_OUTPUT_USD_PER_MILLION` to the applicable
+rates. Missing usage or pricing produces N/A. The estimate uses aggregate input
+and output tokens and does not account for special cached-token discounts.
+Recommendation checks resolve the deterministic list format to catalogue rows.
+Ambiguous or unstructured recommendations are marked unevaluable.
 
 ---
 

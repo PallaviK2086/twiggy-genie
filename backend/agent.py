@@ -298,6 +298,22 @@ def _parse_constraints(text: str) -> dict[str, Any]:
     return constraints
 
 
+def _terse_dish_request(message: str) -> tuple[str, int | None] | None:
+    """Recognize a bare catalogue dish and an optional explicit quantity."""
+    text = message.strip().lower().rstrip(".!")
+    for name in sorted(DISH_KEYWORDS, key=len, reverse=True):
+        pattern = re.escape(name) + r"s?"
+        match = re.fullmatch(rf"(?:(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+)?{pattern}(?:\s+for\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+))?", text)
+        if match:
+            prefix, suffix = match.groups()
+            if prefix and suffix:
+                return name, None
+            raw = prefix or suffix
+            qty = (int(raw) if raw.isdigit() else WORD_NUMBERS[raw]) if raw else None
+            return name, qty if qty and 1 <= qty <= 50 else None
+    return None
+
+
 def _run_deterministic_agent(
     db: Session,
     user: User,
@@ -574,9 +590,15 @@ def _run_deterministic_agent(
         return _handle_preview_guardrail(prev, changed, memory), runner.trace, memory
 
     browse_menu = bool(re.search(r"\b(?:menu|menus)\b", lower))
+    terse = _terse_dish_request(message)
     replace_requested = bool(re.search(r"\breplace\s+(?:my\s+|the\s+)?cart\s+with\b", lower))
     explicit_add = replace_requested or bool(re.search(r"^\s*(?:please\s+)?(?:order|add|buy|get me|i want|i would like)\b", lower))
-    if re.search(r"\b(?:only\s+want\s+recommendations|recommendations\s+only|just\s+recommendations|do\s+not\s+order)\b", lower):
+    if terse:
+        constraints["dish_keyword"] = terse[0]
+        # A quantity makes the request actionable. A bare dish name needs clarification.
+        explicit_add = terse[1] is not None
+        constraints["quantity"] = terse[1]
+    if re.search(r"\b(?:recommend(?:ations)?|suggest(?:ions)?|browse|show|see|do\s+not\s+order)\b", lower):
         explicit_add = False
     rest_query = constraints["restaurant_query"]
     if browse_menu:
@@ -594,15 +616,21 @@ def _run_deterministic_agent(
     budgets = [b for b in (user.budget, constraints["max_total"]) if b is not None and b > 0]
     budget = min(budgets) if budgets else None
     max_unit = budget // qty if budget is not None else None
+    while max_unit is not None and max_unit > 0 and _projected_total(max_unit * qty) > budget:
+        max_unit -= 1
+    if max_unit is not None and max_unit <= 0:
+        return "No dishes fit the requested delivered total.", runner.trace, memory
     query = rest_query or constraints["dish_keyword"]
     sr = runner.call("search_restaurants", city=city, cuisine=constraints["cuisine"] if not browse_menu else None,
                      veg_only=True if constraints["veg_requested"] else None, max_price=max_unit,
                      jain_friendly=True if constraints["jain_requested"] else None,
                      min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
                      exclude_allergens=sorted(effective_allergens), max_eta=constraints["max_eta"],
-                     query=query, open_only=True, limit=10)
+                     query=query, open_only=True, limit=120)
     restaurants = sr.get("restaurants", [])
     if not restaurants and query and not browse_menu:
+        if terse:
+            return f"No matching safe {terse[0]} is available in {city}. Would you like an alternative?", runner.trace, memory
         # Alternatives retain the requested city and all dietary restrictions.
         alt = runner.call("search_restaurants", city=city, exclude_allergens=sorted(effective_allergens),
                           veg_only=True if constraints["veg_requested"] else None,
@@ -618,7 +646,7 @@ def _run_deterministic_agent(
     if browse_menu and not rest_query:
         return "Which restaurant's menu would you like to see?", runner.trace, memory
     candidates = []
-    for rest in restaurants[:5]:
+    for rest in restaurants:
         menu = runner.call("get_menu", restaurant_id=rest["id"], only_safe=True,
                            max_price=max_unit,
                            min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
@@ -630,17 +658,26 @@ def _run_deterministic_agent(
             lines = [f"- {d['name']} \u2014 \u20b9{d['price']}" for d in dishes]
             return f"Menu for {rest['name']} in {city}:\n" + ("\n".join(lines) or "No matching dishes."), runner.trace, memory
         candidates.extend(d for d in dishes
+                          if (not terse or re.sub(r"\s*\((?:regular|large|special|combo)\)\s*$", "", d["name"].lower()).strip() == terse[0])
                           if (constraints["min_spice"] is None or d["spice_level"] >= constraints["min_spice"])
                           and (constraints["max_spice"] is None or d["spice_level"] <= constraints["max_spice"])
                           and (not constraints["dish_keyword"] or constraints["dish_keyword"] in d["name"].lower()))
+        if len(candidates) >= 5:
+            break
     if not candidates:
+        if terse:
+            return f"No matching safe {terse[0]} is available in {city}. Would you like an alternative?", runner.trace, memory
         return f"No matching safe dishes found in {city}.", runner.trace, memory
     if budget is not None:
         candidates = [d for d in candidates if _projected_total(d["price"] * qty) <= budget]
         if not candidates:
             return f"No matching dishes are within your requested total of ₹{constraints['max_total']}.", runner.trace, memory
     if not explicit_add:
-        lines = [f"- {d['name']} \u2014 \u20b9{d['price']} ({d['restaurant_name']})" for d in candidates[:5]]
+        selected = candidates[:5]
+        memory["_recommendation_dish_ids"] = [d["id"] for d in selected]
+        lines = [f"- {d['name']} \u2014 \u20b9{d['price']} ({d['restaurant_name']})" for d in selected]
+        if terse:
+            lines.append("Would you like me to add one to your cart?")
         return "Here are matching options:\n" + "\n".join(lines), runner.trace, memory
     candidates.sort(key=lambda d: (0 if not user.budget or _projected_total(d["price"] * qty) <= user.budget else 1,
                                    -d["rating"], d["eta_minutes"], d["price"]))
@@ -850,6 +887,7 @@ def _run_openai_agent(
 
     runner = ToolRunner(db, user)
     memory = dict(session.memory_json or {})
+    memory.pop("llm_usage", None)
     explicit_confirm = _is_explicit_confirmation(message)
 
     system_prompt = (
@@ -888,6 +926,17 @@ def _run_openai_agent(
             tools=[t for t in OPENAI_TOOLS if t["function"]["name"] in {"search_restaurants", "get_menu", "view_cart"}],
             temperature=0.2,
         )
+        usage = getattr(resp, "usage", None)
+        if usage is None:
+            memory["llm_usage"] = {"complete": False}
+        else:
+            totals = memory.setdefault("llm_usage", {"complete": True, "model": resp.model,
+                "input_tokens": 0, "output_tokens": 0})
+            if totals.get("model") != resp.model or not totals.get("complete"):
+                totals["complete"] = False
+            else:
+                totals["input_tokens"] += usage.prompt_tokens
+                totals["output_tokens"] += usage.completion_tokens
         choice = resp.choices[0].message
         if not choice.tool_calls:
             return (choice.content or "How can I help with your order?"), runner.trace, memory
@@ -972,6 +1021,7 @@ def process_chat_message(
         if provider == "openai":
             provider = "deterministic"
 
+    recommendation_ids = memory.pop("_recommendation_dish_ids", [])
     session.memory_json = memory
     if session.title == "New Order Chat" and message.strip():
         session.title = message.strip()[:60]
@@ -991,8 +1041,10 @@ def process_chat_message(
         "session_id": session.id,
         "provider": provider,
         "reply": reply,
+        "recommendations": [{"dish_id": dish_id} for dish_id in recommendation_ids],
         "tool_calls": trace,
         "cart": cart,
         "pending_confirmation_id": memory.get("pending_confirmation_id"),
         "last_order_id": memory.get("last_order_id"),
+        "llm_usage": memory.get("llm_usage") if provider == "openai" else None,
     }
