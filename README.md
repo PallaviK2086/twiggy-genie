@@ -240,3 +240,32 @@ Ambiguous or unstructured recommendations are marked unevaluable.
 - Without an external LLM API key (`OPENAI_API_KEY`), Genie runs in deterministic tool-calling mode (`LLM_PROVIDER=deterministic`), which is fast and 100% reproducible on structured ordering requests while complex free-form phrasing benefits from enabling `OPENAI_API_KEY`.
 - Anthropic/Gemini API adapters can be added alongside OpenAI in `backend/agent.py`; currently live LLM tool-calling uses the OpenAI-compatible client (`OPENAI_API_KEY` + optional `OPENAI_BASE_URL`), with automatic fallback to the deterministic engine if unavailable.
 - Local SQLite uses city-center coordinate approximations when a user has not supplied custom `lat`/`lng` coordinates.
+
+## Feature Implementation Status
+
+| Feature | Status |
+|---|---|
+| User authentication and profile preferences | Implemented |
+| Restaurant and menu discovery | Implemented |
+| Eight authenticated MCP tools | Implemented |
+| Multi-turn Genie ordering assistant | Implemented |
+| User-specific carts and orders | Implemented |
+| Diet, allergen and budget guardrails | Implemented |
+| Preview and explicit order confirmation | Implemented |
+| Order tracking and lifecycle simulator | Implemented |
+| Automated tests and evaluation runner | Implemented |
+| Production deployment | Deployed |
+
+## AI Usage Disclosure
+
+AI development assistance:
+- ChatGPT: Used for technical guidance, debugging discussions, reviewing implementation decisions and documentation.
+- OpenAI Codex: Used for coding assistance, debugging and test-related improvements.
+
+AI assistance was used as a development aid. The project was reviewed and tested locally, and the developer is responsible for understanding and explaining the submitted implementation.
+
+## Latest Verification
+
+The complete local automated test suite passed: **91 tests passed**.
+The original 40-case evaluation recorded 34/40 successful cases (85%) with zero constraint violations. A separate 16-case supplemental evaluation recorded 16/16 successful cases with zero constraint violations. These are separate evaluation sets.
+

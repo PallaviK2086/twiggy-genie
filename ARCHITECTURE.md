@@ -67,3 +67,38 @@ Genie supports OpenAI-compatible tool-calling (`LLM_PROVIDER=openai` / `auto` wh
 - Handles multi-turn context (`"Make it two"`, `"Swap paneer for something less spicy"`) via `ChatSession.memory_json`
 - Asks concise clarifying questions when context is missing (`"something nice"`, `"make it two"` on empty cart)
 - Always displays the itemized summary and asks `"Would you like me to place this order?"` before invoking `place_order`
+
+## 6. Data Model
+
+The SQLAlchemy schema in `backend/models.py` contains these core entities:
+
+| Entity | Purpose | Important relationships |
+|---|---|---|
+| User | Authentication, diet, allergens, city and budget preferences | Has cart items and orders |
+| Restaurant | Restaurant identity, location, cuisine, rating and availability | Has many dishes |
+| Dish | Menu item, price, diet type, spice, allergens and preparation time | Belongs to a restaurant |
+| CartItem | User-specific selected dishes and quantities | References user, restaurant and dish |
+| OrderConfirmation | Temporary order preview, cart hash, expiry and usage state | Belongs to a user and restaurant |
+| Order | Confirmed order, item snapshot, totals, delivery details and status | References user, restaurant and confirmation |
+| ChatSession | Conversation title and multi-turn memory | Belongs to a user |
+| ChatMessage | Conversation messages and tool-call history | Belongs to a chat session |
+
+### Main Relationships
+
+- One restaurant has many dishes.
+- One user has many cart items and orders.
+- Each cart item references one user, restaurant and dish.
+- Each order references its user, restaurant and unique order confirmation.
+- One user can have multiple chat sessions; each session contains multiple messages.
+- Foreign keys and user-scoped queries support data integrity and user isolation.
+
+## 7. Design Trade-offs
+
+- **FastAPI + SQLAlchemy:** Provides typed API development and a consistent ORM layer across local and production databases.
+- **SQLite locally, PostgreSQL in production:** Keeps local setup simple while supporting a persistent production database.
+- **Shared commerce service:** REST endpoints, MCP tools and the Genie agent use shared business logic to avoid inconsistent ordering rules.
+- **Deterministic and LLM-based agent modes:** Deterministic mode enables reproducible evaluation without API costs; LLM mode supports more flexible natural-language interaction.
+- **Database-backed confirmation records:** A short-lived, user-bound confirmation ID and cart hash allow the backend to validate the exact cart before order placement.
+- **Simulated order lifecycle:** Provides demonstrable order tracking without depending on external delivery-provider integrations.
+- **City-center coordinate fallback:** Enables ETA calculation when exact user coordinates are unavailable, with reduced location precision.
+
