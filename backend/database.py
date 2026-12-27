@@ -4,8 +4,15 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from backend.config import settings
 
 
+def normalize_database_url(url: str) -> str:
+    scheme, separator, remainder = url.partition("://")
+    if separator and scheme.lower().split("+", 1)[0] in {"postgres", "postgresql"}:
+        return "postgresql+psycopg2://" + remainder
+    return url
+
+
 def _make_engine():
-    url = settings.DATABASE_URL
+    url = normalize_database_url(settings.DATABASE_URL)
     connect_args = {}
     if url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
