@@ -343,6 +343,20 @@ def _merge_request_constraints(current: dict[str, Any], memory: dict[str, Any]) 
     return merged
 
 
+def unique_recommendations(dishes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the first occurrence of each catalogue dish at its restaurant."""
+    seen = set()
+    unique = []
+    for dish in dishes:
+        identity = (dish.get("restaurant_id"), dish.get("id"))
+        if all(part is not None for part in identity):
+            if identity in seen:
+                continue
+            seen.add(identity)
+        unique.append(dish)
+    return unique
+
+
 def _terse_dish_request(message: str) -> tuple[str, int | None] | None:
     """Recognize a bare catalogue dish and an optional explicit quantity."""
     text = message.strip().lower().rstrip(".!")
@@ -716,6 +730,7 @@ def _run_deterministic_agent(
                           if (constraints["min_spice"] is None or d["spice_level"] >= constraints["min_spice"])
                           and (constraints["max_spice"] is None or d["spice_level"] <= constraints["max_spice"])
                           and (not constraints["dish_keyword"] or constraints["dish_keyword"] in d["name"].lower()))
+        candidates = unique_recommendations(candidates)
         if len(candidates) >= 5:
             break
     if not candidates:
