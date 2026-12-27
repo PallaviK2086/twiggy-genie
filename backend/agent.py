@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from backend import commerce_service, mcp_tools
 from backend.config import settings
 from backend.guardrails import (
+    FOOD_CATEGORY_PATTERNS,
     GuardrailViolation,
     is_dish_allergen_safe,
     is_dish_diet_safe,
@@ -209,13 +210,16 @@ def _parse_constraints(text: str) -> dict[str, Any]:
     nonveg_requested = bool(NONVEG_RE.search(lower))
     without_nonveg = NONVEG_RE.sub(" ", lower)
     veg_requested = bool(re.search(r"\bveg(?:etarian)?\b", without_nonveg))
-    food_terms = [term for term, pattern in (
-        ("chicken", r"\bchicken\b"), ("mutton", r"\bmutton\b"),
-        ("seafood", r"\bsea\s*food\b"), ("fish", r"\bfish\b"),
-        ("prawn", r"\bprawns?\b"),
-    ) if re.search(pattern, lower)]
+    seafood_words = r"(?:sea\s*food|fish|prawns?|shrimps?|crabs?|lobsters?|squid|mussels?|oysters?|clams?|octopus)"
+    food_text = re.sub(
+        rf"\b(?:no|without|avoid|exclude|excluding|free\s+of|allergic\s+to)\s+{seafood_words}"
+        rf"(?:\s*(?:,|and|or)\s*{seafood_words})*\b", " ", lower
+    )
+    food_text = re.sub(rf"\b{seafood_words}[-\s]free\b", " ", food_text)
+    food_terms = [term for term, pattern in FOOD_CATEGORY_PATTERNS.items()
+                  if re.search(r"\bsea\s*food\b" if term == "seafood" else pattern, food_text, re.I)]
     if "seafood" in food_terms:
-        food_terms = [t for t in food_terms if t not in {"fish", "prawn"}]
+        food_terms = [t for t in food_terms if t in {"chicken", "mutton", "seafood"}]
     constraints: dict[str, Any] = {
         "max_total": None,
         "max_eta": None,
@@ -271,7 +275,8 @@ def _parse_constraints(text: str) -> dict[str, Any]:
         (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+(gluten|wheat)", "gluten"),
         (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+(soy|soya)", "soy"),
         (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+(eggs?)", "egg"),
-        (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+(shellfish|prawns?|shrimp)", "shellfish"),
+        (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+(shellfish|prawns?|shrimps?|crabs?|lobsters?)", "shellfish"),
+        (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+fish\b", "fish"),
         (r"(?:no|without|avoid|free\s+of|allergic\s+to)\s+(tree\s*nuts?|nuts?|cashews?|almonds?)", "tree_nut"),
         (r"(gluten|dairy|peanut|soy|egg|shellfish|nut)[-\s]free", None),
     ]
@@ -280,8 +285,10 @@ def _parse_constraints(text: str) -> dict[str, Any]:
             raw = fixed or m.group(1)
             constraints["extra_allergens"].extend(normalize_allergens([raw]))
     for clause in re.finditer(r"\b(?:exclude|excluding|avoid|without|no|free\s+of)\s+([^.!?;]+)", lower):
-        for allergen in re.findall(r"\b(?:peanuts?|groundnuts?|dairy|milk|lactose|gluten|wheat|soy|soya|eggs?|shellfish)\b", clause.group(1)):
+        for allergen in re.findall(r"\b(?:peanuts?|groundnuts?|dairy|milk|lactose|gluten|wheat|soy|soya|eggs?|shellfish|fish|prawns?|shrimps?|crabs?|lobsters?|seafood)\b", clause.group(1)):
             constraints["extra_allergens"].extend(normalize_allergens([allergen]))
+            if allergen == "seafood":
+                constraints["extra_allergens"].append("fish")
 
     # Quantity extraction
     m_qty_num = re.search(r"\b(?:order|get|make\s+it|want)\s+(\d+)\b", lower)
@@ -302,7 +309,7 @@ def _parse_constraints(text: str) -> dict[str, Any]:
             break
 
     for dkw in DISH_KEYWORDS:
-        if dkw in without_nonveg:
+        if re.search(r"\b" + re.escape(dkw) + r"s?\b", NONVEG_RE.sub(" ", food_text)):
             constraints["dish_keyword"] = dkw
             break
 

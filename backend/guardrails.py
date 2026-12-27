@@ -57,8 +57,12 @@ ALLERGEN_ALIASES = {
     "prawn": "shellfish",
     "prawns": "shellfish",
     "shrimp": "shellfish",
+    "shrimps": "shellfish",
     "crab": "shellfish",
+    "crabs": "shellfish",
     "lobster": "shellfish",
+    "lobsters": "shellfish",
+    "fish": "fish",
     "seafood": "shellfish",
     "soy": "soy",
     "soya": "soy",
@@ -130,9 +134,17 @@ def normalize_allergens(items: Iterable[str] | None) -> list[str]:
 FOOD_CATEGORY_PATTERNS = {
     "chicken": r"\bchicken\b",
     "mutton": r"\bmutton\b",
-    "seafood": r"\b(?:fish|prawns?|shrimp|crabs?|lobsters?|seafood)\b",
+    "seafood": r"\b(?:fish|prawns?|shrimps?|crabs?|lobsters?|squid|mussels?|oysters?|clams?|octopus|sea\s*food)\b",
     "fish": r"\bfish\b",
     "prawn": r"\bprawns?\b",
+    "shrimp": r"\bshrimps?\b",
+    "crab": r"\bcrabs?\b",
+    "lobster": r"\blobsters?\b",
+    "squid": r"\bsquid\b",
+    "mussel": r"\bmussels?\b",
+    "oyster": r"\boysters?\b",
+    "clam": r"\bclams?\b",
+    "octopus": r"\boctopus\b",
 }
 
 
@@ -189,6 +201,15 @@ def is_dish_allergen_safe(dish, user_allergens: Iterable[str]) -> Tuple[bool, st
 
     norm_dish = set(normalize_allergens(raw_allergens))
     overlap = sorted(norm_user.intersection(norm_dish))
+    # Some catalogue rows omit fish or shellfish from the allergen list.
+    # A named ingredient can establish a reason to reject, never a reason to accept.
+    name = getattr(dish, "name", "") or ""
+    for allergen, pattern in (
+        ("fish", r"\bfish\b"),
+        ("shellfish", r"\b(?:prawns?|shrimps?|crabs?|lobsters?|squid|mussels?|oysters?|clams?|octopus)\b"),
+    ):
+        if allergen in norm_user and re.search(pattern, name, re.I) and allergen not in overlap:
+            overlap.append(allergen)
     if overlap:
         return False, f"Dish '{dish.name}' contains restricted allergen(s): {', '.join(overlap)}."
 
