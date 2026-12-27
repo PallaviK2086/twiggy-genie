@@ -112,3 +112,36 @@ def test_over_budget_change_requires_approval(db_user):
     approved = process_chat_message(db, user, "Yes", retry["session_id"])
     assert approved["cart"]["items"][0]["quantity"] == 2
     assert approved["pending_confirmation_id"]
+
+
+def test_cart_operations_are_traced_once(db_user):
+    db, user = db_user
+    result = process_chat_message(db, user, "Order plain dosa")
+    names = [call["tool"] for call in result["tool_calls"]]
+    assert names.count("view_cart") == 1
+    assert names.count("add_to_cart") == 1
+    assert names.count("preview_order") == 1
+    assert result["cart"]["items"][0]["dish_id"] == "D1"
+
+
+def test_spice_range_filters_candidates(db_user, monkeypatch):
+    from backend import mcp_tools
+
+    db, user = db_user
+    db.get(Dish, "D1").spice_level = 1
+    db.add(Dish(id="D6", restaurant_id="R1", name="Medium Dosa", price=200,
+                veg_type="veg", allergens=[], allergens_known=True, spice_level=3, rating=4))
+    db.add(Dish(id="D7", restaurant_id="R1", name="Fiery Dosa", price=200,
+                veg_type="veg", allergens=[], allergens_known=True, spice_level=5, rating=5))
+    db.commit()
+    original = mcp_tools.tool_get_menu
+
+    def broad_menu(db, user, **kwargs):
+        assert kwargs["min_spice"] == 3
+        assert kwargs["max_spice"] == 4
+        # Exercise candidate filtering even if a menu provider returns extra dishes.
+        return original(db, user, **{**kwargs, "min_spice": None, "max_spice": None})
+
+    monkeypatch.setattr(mcp_tools, "tool_get_menu", broad_menu)
+    result = process_chat_message(db, user, "Order dosa with spice between 3 and 4")
+    assert [item["dish_id"] for item in result["cart"]["items"]] == ["D6"]

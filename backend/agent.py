@@ -137,6 +137,24 @@ class ToolRunner:
         self.user = user
         self.trace: list[dict[str, Any]] = []
 
+    def service_cart_change(self, name, operation, **kwargs):
+        started = time.perf_counter()
+        try:
+            cart = operation(self.db, self.user, **kwargs)
+        except GuardrailViolation as exc:
+            self.trace.append({
+                "tool": name, "args": kwargs, "ok": False,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                "summary": exc.message,
+            })
+            raise
+        self.trace.append({
+            "tool": name, "args": kwargs, "ok": True,
+            "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+            "summary": self._summarize_result(name, {"cart": cart}),
+        })
+        return cart
+
     def call(self, name: str, **kwargs) -> dict[str, Any]:
         started = time.perf_counter()
         fn_map = {
@@ -220,6 +238,14 @@ def _parse_constraints(text: str) -> dict[str, Any]:
         constraints["min_spice"] = 3
     if re.search(r"\b(less\s+spicy|not\s+spicy|mild|light)\b", lower):
         constraints["max_spice"] = 2
+    spice_range = re.search(r"\bspice(?:\s+level)?\s+between\s+([1-5])\s+and\s+([1-5])\b", lower)
+    if spice_range:
+        constraints["min_spice"] = int(spice_range.group(1))
+        constraints["max_spice"] = int(spice_range.group(2))
+    for key, pattern in (("min_spice", r"minimum|min"), ("max_spice", r"maximum|max")):
+        match = re.search(rf"\b(?:{pattern})\s+spice(?:\s+level)?\s+([1-5])\b", lower)
+        if match:
+            constraints[key] = int(match.group(1))
 
     # Explicit allergen mentions in text
     allergen_patterns = [
@@ -280,7 +306,7 @@ def _run_deterministic_agent(
     memory["request_allergens"] = sorted(set(normalize_allergens(memory.get("request_allergens", []))) | set(requested))
     if _is_explicit_confirmation(message) or re.match(r"^(?:view|show|check)\s+(?:my\s+)?cart|^(?:preview|checkout)\b", lower):
         from backend.models import Dish
-        for item in commerce_service.view_cart(db, user)["items"]:
+        for item in runner.call("view_cart")["cart"]["items"]:
             dish = db.get(Dish, item["dish_id"])
             if not dish:
                 return "A cart item is no longer available.", runner.trace, memory
@@ -404,7 +430,7 @@ def _run_deterministic_agent(
     pending_action = memory.pop("pending_cart_action", None)
     if pending_action and _is_explicit_confirmation(message):
         try:
-            current = commerce_service.view_cart(db, user)
+            current = runner.call("view_cart")["cart"]
             signature = [[i["dish_id"], i["quantity"], i["unit_price"]] for i in current["items"]]
             if pending_action.get("cart_signature") != signature or pending_action.get("budget") != user.budget:
                 return "Your cart changed. Please request the change again.", runner.trace, memory
@@ -418,9 +444,9 @@ def _run_deterministic_agent(
             if not dish or dish.price != pending_action.get("unit_price"):
                 return "The dish price changed. Please request the change again.", runner.trace, memory
             if op == "add":
-                cart = commerce_service.add_to_cart(db, user, **args, budget_override_approved=True)
+                cart = runner.service_cart_change("add_to_cart", commerce_service.add_to_cart, **args, budget_override_approved=True)
             elif op == "update":
-                cart = commerce_service.update_cart_item(db, user, **args, budget_override_approved=True)
+                cart = runner.service_cart_change("update_cart_item", commerce_service.update_cart_item, **args, budget_override_approved=True)
             else:
                 return "Please request the cart change again.", runner.trace, memory
             memory["budget_override_approved"] = True
@@ -445,7 +471,7 @@ def _run_deterministic_agent(
     exclusions.update(constraints["extra_allergens"])
     memory["request_allergens"] = sorted(exclusions)
     effective_allergens = set(normalize_allergens(user.allergens or [])) | exclusions
-    cart = commerce_service.view_cart(db, user)
+    cart = runner.call("view_cart")["cart"]
     items = cart["items"]
 
     def safe_dish(d):
@@ -459,9 +485,9 @@ def _run_deterministic_agent(
     def finish_change(operation, args):
         try:
             if operation == "add":
-                changed = commerce_service.add_to_cart(db, user, **args)
+                changed = runner.service_cart_change("add_to_cart", commerce_service.add_to_cart, **args)
             else:
-                changed = commerce_service.update_cart_item(db, user, **args)
+                changed = runner.service_cart_change("update_cart_item", commerce_service.update_cart_item, **args)
             memory["pending_confirmation_id"] = None
             memory["budget_override_approved"] = False
             memory["high_value_approved"] = False
@@ -498,7 +524,7 @@ def _run_deterministic_agent(
         target = matches[0] if len(matches) == 1 else (items[0] if len(items) == 1 else None)
         if not target:
             return "Which cart item should I remove?", runner.trace, memory
-        commerce_service.remove_cart_item(db, user, target["id"])
+        runner.service_cart_change("remove_cart_item", commerce_service.remove_cart_item, item_id=target["id"])
         memory["pending_confirmation_id"] = None
         return "Removed the item from your cart.", runner.trace, memory
 
@@ -514,7 +540,7 @@ def _run_deterministic_agent(
             return "No suitable safe alternative is available.", runner.trace, memory
         replacement = sorted(choices, key=lambda d: (-d["rating"], d["price"]))[0]
         try:
-            changed = commerce_service.replace_cart_item(db, user, item_id=target["id"],
+            changed = runner.service_cart_change("replace_cart_item", commerce_service.replace_cart_item, item_id=target["id"],
                 dish_id=replacement["id"], quantity=target["quantity"])
         except GuardrailViolation as exc:
             return exc.message, runner.trace, memory
@@ -528,7 +554,7 @@ def _run_deterministic_agent(
     swap = memory.pop("suggested_swap", None)
     if swap and _is_explicit_confirmation(message):
         try:
-            changed = commerce_service.replace_cart_item(db, user, **swap)
+            changed = runner.service_cart_change("replace_cart_item", commerce_service.replace_cart_item, **swap)
         except GuardrailViolation as exc:
             return exc.message, runner.trace, memory
         memory["pending_confirmation_id"] = None
@@ -582,7 +608,10 @@ def _run_deterministic_agent(
                 return "Which restaurant did you mean? " + ", ".join(r["name"] for r in restaurants), runner.trace, memory
             lines = [f"- {d['name']} \u2014 \u20b9{d['price']}" for d in dishes]
             return f"Menu for {rest['name']} in {city}:\n" + ("\n".join(lines) or "No matching dishes."), runner.trace, memory
-        candidates.extend(d for d in dishes if not constraints["dish_keyword"] or constraints["dish_keyword"] in d["name"].lower())
+        candidates.extend(d for d in dishes
+                          if (constraints["min_spice"] is None or d["spice_level"] >= constraints["min_spice"])
+                          and (constraints["max_spice"] is None or d["spice_level"] <= constraints["max_spice"])
+                          and (not constraints["dish_keyword"] or constraints["dish_keyword"] in d["name"].lower()))
     if not candidates:
         return f"No matching safe dishes found in {city}.", runner.trace, memory
     if constraints["max_total"] is not None:
