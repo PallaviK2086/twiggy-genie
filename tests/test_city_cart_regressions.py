@@ -145,3 +145,54 @@ def test_spice_range_filters_candidates(db_user, monkeypatch):
     monkeypatch.setattr(mcp_tools, "tool_get_menu", broad_menu)
     result = process_chat_message(db, user, "Order dosa with spice between 3 and 4")
     assert [item["dish_id"] for item in result["cart"]["items"]] == ["D6"]
+
+
+def test_nonveg_profile_respects_request_without_mutating_cart(db_user):
+    db, user = db_user
+    user.diet = "nonveg"
+    user.allergens = []
+    for did, name, price, veg, allergens, spice in [
+        ("D6", "Spicy Vegetable Bowl", 150, "veg", [], 4),
+        ("D7", "Cream Bowl", 120, "veg", ["dairy"], 5),
+        ("D8", "Nut Bowl", 120, "veg", ["peanut"], 5),
+        ("D9", "Chicken Kathi Roll", 120, "nonveg", [], 5),
+        ("D10", "Costly Bowl", 210, "veg", [], 5),
+        ("D11", "Mild Bowl", 120, "veg", [], 2),
+    ]:
+        db.add(Dish(id=did, restaurant_id="R1", name=name, price=price,
+                    veg_type=veg, allergens=allergens, allergens_known=True, spice_level=spice))
+    db.commit()
+    before = commerce.add_to_cart(db, user, "D1")
+    result = process_chat_message(
+        db, user, "I'm vegetarian. Find a very spicy dish under \u20b9200. "
+                  "Exclude peanuts and dairy. I only want recommendations."
+    )
+    assert "Spicy Vegetable Bowl" in result["reply"]
+    for name in ("Cream Bowl", "Nut Bowl", "Chicken Kathi Roll", "Costly Bowl", "Mild Bowl"):
+        assert name not in result["reply"]
+    assert result["cart"] == before
+    calls = result["tool_calls"]
+    search = next(c["args"] for c in calls if c["tool"] == "search_restaurants")
+    assert search["veg_only"] is True
+    assert set(search["exclude_allergens"]) == {"peanut", "dairy"}
+    assert search["min_spice"] == 4
+    assert not any(c["tool"] == "add_to_cart" for c in calls)
+    db.refresh(user)
+    assert user.diet == "nonveg"
+
+
+def test_direct_mcp_search_combines_profile_and_request_filters(db_user):
+    from backend.mcp_tools import tool_search_restaurants
+
+    db, user = db_user
+    user.diet = "nonveg"
+    user.allergens = ["gluten"]
+    db.get(Dish, "D1").spice_level = 4
+    db.commit()
+    result = tool_search_restaurants(db, user, city="Hyderabad", veg_only=True,
+                                    exclude_allergens=["peanuts", "dairy"], min_spice=4, max_price=280)
+    assert result["ok"]
+    dishes = [d for r in result["restaurants"] for d in r["sample_dishes"]]
+    assert dishes
+    assert all(d["veg_type"] == "veg" and d["spice_level"] >= 4 and d["price"] <= 280
+               and not set(d["allergens"]) & {"peanut", "dairy", "gluten"} for d in dishes)

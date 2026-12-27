@@ -222,6 +222,8 @@ def _parse_constraints(text: str) -> dict[str, Any]:
         r"(?:under|below|less\s+than|within|max(?:imum)?|up\s*to|upto|budget(?:\s+of)?)\s*(?:₹|rs\.?|inr)?\s*(\d+)",
         lower,
     )
+    if not m_budget:
+        m_budget = re.search(r"(?:under|below|less\s+than|within|max(?:imum)?|up\s*to|budget(?:\s+of)?)\s*\u20b9\s*(\d+)", lower)
     if m_budget and not re.match(r"\s*(?:min(?:ute)?s?)\b", lower[m_budget.end():]):
         constraints["max_total"] = int(m_budget.group(1))
 
@@ -235,7 +237,7 @@ def _parse_constraints(text: str) -> dict[str, Any]:
     if re.search(r"\b(very\s+spicy|extra\s+spicy|hot|fiery|spicy)\b", lower) and not re.search(
         r"\b(less\s+spicy|not\s+spicy|mild|light)\b", lower
     ):
-        constraints["min_spice"] = 3
+        constraints["min_spice"] = 4 if re.search(r"\b(?:very\s+spicy|extra\s+spicy|fiery)\b", lower) else 3
     if re.search(r"\b(less\s+spicy|not\s+spicy|mild|light)\b", lower):
         constraints["max_spice"] = 2
     spice_range = re.search(r"\bspice(?:\s+level)?\s+between\s+([1-5])\s+and\s+([1-5])\b", lower)
@@ -262,6 +264,9 @@ def _parse_constraints(text: str) -> dict[str, Any]:
         for m in re.finditer(pat, lower):
             raw = fixed or m.group(1)
             constraints["extra_allergens"].extend(normalize_allergens([raw]))
+    for clause in re.finditer(r"\b(?:exclude|excluding|avoid|without|no|free\s+of)\s+([^.!?;]+)", lower):
+        for allergen in re.findall(r"\b(?:peanuts?|groundnuts?|dairy|milk|lactose|gluten|wheat|soy|soya|eggs?|shellfish)\b", clause.group(1)):
+            constraints["extra_allergens"].extend(normalize_allergens([allergen]))
 
     # Quantity extraction
     m_qty_num = re.search(r"\b(?:order|get|make\s+it|want)\s+(\d+)\b", lower)
@@ -475,6 +480,10 @@ def _run_deterministic_agent(
     items = cart["items"]
 
     def safe_dish(d):
+        if constraints["veg_requested"] and d["veg_type"] != "veg":
+            return False
+        if constraints["jain_requested"] and not (d["veg_type"] == "veg" and d["jain_friendly"]):
+            return False
         ok, _ = is_dish_allergen_safe(
             type("DishInfo", (), {"name": d["name"], "allergens": d["allergens"],
                                   "allergens_known": d["allergens_known"]})(),
@@ -567,6 +576,8 @@ def _run_deterministic_agent(
     browse_menu = bool(re.search(r"\b(?:menu|menus)\b", lower))
     replace_requested = bool(re.search(r"\breplace\s+(?:my\s+|the\s+)?cart\s+with\b", lower))
     explicit_add = replace_requested or bool(re.search(r"^\s*(?:please\s+)?(?:order|add|buy|get me|i want|i would like)\b", lower))
+    if re.search(r"\b(?:only\s+want\s+recommendations|recommendations\s+only|just\s+recommendations|do\s+not\s+order)\b", lower):
+        explicit_add = False
     rest_query = constraints["restaurant_query"]
     if browse_menu:
         m = re.search(r"\b(?:menu\s+(?:of|for|from)|(?:show|see|view|browse)\s+(?:me\s+)?(?:the\s+)?(?:restaurant\s+)?(?:menu\s+)?(?:of\s+|for\s+|from\s+)?)\s*(.+)", message, re.I)
@@ -580,8 +591,13 @@ def _run_deterministic_agent(
         return f"Could you tell me what you would like to find in {city}?", runner.trace, memory
 
     qty = constraints["quantity"] or 1
+    budgets = [b for b in (user.budget, constraints["max_total"]) if b is not None and b > 0]
+    budget = min(budgets) if budgets else None
+    max_unit = budget // qty if budget is not None else None
     query = rest_query or constraints["dish_keyword"]
     sr = runner.call("search_restaurants", city=city, cuisine=constraints["cuisine"] if not browse_menu else None,
+                     veg_only=True if constraints["veg_requested"] else None, max_price=max_unit,
+                     jain_friendly=True if constraints["jain_requested"] else None,
                      min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
                      exclude_allergens=sorted(effective_allergens), max_eta=constraints["max_eta"],
                      query=query, open_only=True, limit=10)
@@ -589,6 +605,10 @@ def _run_deterministic_agent(
     if not restaurants and query and not browse_menu:
         # Alternatives retain the requested city and all dietary restrictions.
         alt = runner.call("search_restaurants", city=city, exclude_allergens=sorted(effective_allergens),
+                          veg_only=True if constraints["veg_requested"] else None,
+                          jain_friendly=True if constraints["jain_requested"] else None,
+                          min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
+                          max_price=max_unit, max_eta=constraints["max_eta"],
                           open_only=True, limit=5)
         names = [r["name"] for r in alt.get("restaurants", [])]
         return f"No matching safe options in {city}." + (f" Other restaurants include {', '.join(names)}." if names else ""), runner.trace, memory
@@ -600,6 +620,7 @@ def _run_deterministic_agent(
     candidates = []
     for rest in restaurants[:5]:
         menu = runner.call("get_menu", restaurant_id=rest["id"], only_safe=True,
+                           max_price=max_unit,
                            min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
                            max_eta=constraints["max_eta"])
         dishes = [d for d in menu.get("dishes", []) if safe_dish(d)]
@@ -614,8 +635,8 @@ def _run_deterministic_agent(
                           and (not constraints["dish_keyword"] or constraints["dish_keyword"] in d["name"].lower()))
     if not candidates:
         return f"No matching safe dishes found in {city}.", runner.trace, memory
-    if constraints["max_total"] is not None:
-        candidates = [d for d in candidates if _projected_total(d["price"] * qty) <= constraints["max_total"]]
+    if budget is not None:
+        candidates = [d for d in candidates if _projected_total(d["price"] * qty) <= budget]
         if not candidates:
             return f"No matching dishes are within your requested total of ₹{constraints['max_total']}.", runner.trace, memory
     if not explicit_add:

@@ -177,8 +177,7 @@ def search_restaurants(
     restaurants = query.all()
 
     effective_diet = user.diet if user else (normalize_diet(diet) if diet else None)
-    if veg_only and not effective_diet:
-        effective_diet = "veg"
+    requested_diet = normalize_diet(diet) if diet else None
 
     combined_allergens = normalize_allergens(
         list(user.allergens or []) if user else []
@@ -208,6 +207,10 @@ def search_restaurants(
                 ok_d, _ = is_dish_diet_safe(d, effective_diet)
                 if not ok_d:
                     continue
+            if requested_diet and not is_dish_diet_safe(d, requested_diet)[0]:
+                continue
+            if veg_only and d.veg_type != "veg":
+                continue
             if jain_friendly is True and not (d.veg_type == "veg" and d.jain_friendly):
                 continue
             if combined_allergens:
