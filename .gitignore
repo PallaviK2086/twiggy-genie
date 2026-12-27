@@ -14,3 +14,4 @@ evals/eval_twiggy.db
 data/twiggy_genie_v1.zip
 .DS_Store
 Thumbs.db
+*.tsbuildinfo

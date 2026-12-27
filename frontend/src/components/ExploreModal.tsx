@@ -63,6 +63,7 @@ export const ExploreModal: React.FC<ExploreModalProps> = ({
       onCartUpdated(cart)
     } catch (e) {
       if (e instanceof ApiError && e.code === 'CART_RESTAURANT_CONFLICT') {
+        if (!window.confirm('Replace your existing cart with this dish?')) return
         try {
           const cart = await api.addToCart(token, dish.id, 1, true)
           onCartUpdated(cart)

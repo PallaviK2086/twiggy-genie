@@ -176,7 +176,7 @@ def search_restaurants(
 
     restaurants = query.all()
 
-    effective_diet = normalize_diet(diet) if diet else (user.diet if user else None)
+    effective_diet = user.diet if user else (normalize_diet(diet) if diet else None)
     if veg_only and not effective_diet:
         effective_diet = "veg"
 
@@ -246,7 +246,7 @@ def search_restaurants(
             )
         ) or bool(exclude_allergens) or bool(q_lower)
 
-        if has_dish_filters and not matching_dishes:
+        if (has_dish_filters or effective_diet or combined_allergens) and not matching_dishes:
             continue
 
         if not matching_dishes and not has_dish_filters:
@@ -453,12 +453,22 @@ def view_cart(db: Session, user: User) -> dict[str, Any]:
     }
 
 
+def _validate_prospective_budget(user: User, subtotal: int, budget_override_approved: bool = False) -> None:
+    total = subtotal + compute_delivery_fee(subtotal)
+    if user.budget and total > user.budget and not budget_override_approved:
+        raise GuardrailViolation(
+            "BUDGET_EXCEEDED",
+            f"Proposed total ₹{total} exceeds your budget of ₹{user.budget}.",
+        )
+
+
 def add_to_cart(
     db: Session,
     user: User,
     dish_id: str,
     quantity: int = 1,
     replace_cart: bool = False,
+    budget_override_approved: bool = False,
 ) -> dict[str, Any]:
     if quantity < 1 or quantity > 50:
         raise GuardrailViolation("INVALID_QUANTITY", "Quantity must be between 1 and 50.", 400)
@@ -482,6 +492,17 @@ def add_to_cart(
     validate_dish_for_user(dish, user)
 
     existing_items = db.query(CartItem).filter(CartItem.user_id == user.id).all()
+    subtotal = sum(
+        db.get(Dish, ci.dish_id).price * ci.quantity
+        for ci in existing_items
+        if not replace_cart
+    )
+    _validate_prospective_budget(user, subtotal + dish.price * quantity, budget_override_approved)
+    if existing_items and replace_cart:
+        for ci in existing_items:
+            db.delete(ci)
+        db.flush()
+        existing_items = []
     if existing_items:
         other_rest_ids = {ci.restaurant_id for ci in existing_items if ci.restaurant_id != restaurant.id}
         if other_rest_ids:
@@ -524,7 +545,8 @@ def add_to_cart(
     return view_cart(db, user)
 
 
-def update_cart_item(db: Session, user: User, item_id: int | str, quantity: int) -> dict[str, Any]:
+def update_cart_item(db: Session, user: User, item_id: int | str, quantity: int,
+                     budget_override_approved: bool = False) -> dict[str, Any]:
     if quantity < 0 or quantity > 50:
         raise GuardrailViolation("INVALID_QUANTITY", "Quantity must be between 0 and 50.", 400)
 
@@ -551,8 +573,31 @@ def update_cart_item(db: Session, user: User, item_id: int | str, quantity: int)
         if not dish:
             raise GuardrailViolation("DISH_NOT_FOUND", "Dish no longer exists.", 404)
         validate_dish_for_user(dish, user)
+        rows = db.query(CartItem).filter(CartItem.user_id == user.id).all()
+        subtotal = sum(db.get(Dish, row.dish_id).price * row.quantity for row in rows if row.id != ci.id)
+        _validate_prospective_budget(user, subtotal + dish.price * quantity, budget_override_approved)
         ci.quantity = quantity
 
+    db.commit()
+    return view_cart(db, user)
+
+
+def replace_cart_item(db: Session, user: User, item_id: int, dish_id: str, quantity: int) -> dict[str, Any]:
+    item = db.query(CartItem).filter(CartItem.id == item_id, CartItem.user_id == user.id).first()
+    dish = db.get(Dish, dish_id)
+    if not item or not dish or dish.restaurant_id != item.restaurant_id:
+        raise GuardrailViolation("INVALID_REPLACEMENT", "The item or replacement is no longer available.")
+    restaurant = db.get(Restaurant, dish.restaurant_id)
+    if not restaurant or not restaurant.is_open or quantity < 1 or quantity > 50:
+        raise GuardrailViolation("INVALID_REPLACEMENT", "The replacement is unavailable.")
+    validate_dish_for_user(dish, user)
+    rows = db.query(CartItem).filter(CartItem.user_id == user.id).all()
+    if any(row.id != item.id and row.dish_id == dish.id for row in rows):
+        raise GuardrailViolation("DUPLICATE_ITEM", "That dish is already in the cart.")
+    subtotal = sum(db.get(Dish, row.dish_id).price * row.quantity for row in rows if row.id != item.id)
+    _validate_prospective_budget(user, subtotal + dish.price * quantity)
+    item.dish_id = dish.id
+    item.quantity = quantity
     db.commit()
     return view_cart(db, user)
 

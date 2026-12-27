@@ -204,7 +204,7 @@ def _parse_constraints(text: str) -> dict[str, Any]:
         r"(?:under|below|less\s+than|within|max(?:imum)?|up\s*to|upto|budget(?:\s+of)?)\s*(?:₹|rs\.?|inr)?\s*(\d+)",
         lower,
     )
-    if m_budget:
+    if m_budget and not re.match(r"\s*(?:min(?:ute)?s?)\b", lower[m_budget.end():]):
         constraints["max_total"] = int(m_budget.group(1))
 
     m_eta = re.search(
@@ -276,10 +276,26 @@ def _run_deterministic_agent(
     runner = ToolRunner(db, user)
     memory = dict(session.memory_json or {})
     lower = message.strip().lower()
+    requested = _parse_constraints(message)["extra_allergens"]
+    memory["request_allergens"] = sorted(set(normalize_allergens(memory.get("request_allergens", []))) | set(requested))
+    if _is_explicit_confirmation(message) or re.match(r"^(?:view|show|check)\s+(?:my\s+)?cart|^(?:preview|checkout)\b", lower):
+        from backend.models import Dish
+        for item in commerce_service.view_cart(db, user)["items"]:
+            dish = db.get(Dish, item["dish_id"])
+            if not dish:
+                return "A cart item is no longer available.", runner.trace, memory
+            ok, reason = is_dish_allergen_safe(dish, list(user.allergens or []) + memory["request_allergens"])
+            if not ok:
+                return reason + " Please remove the item before continuing.", runner.trace, memory
+    if not _is_explicit_confirmation(message):
+        memory["pending_confirmation_id"] = None
+        memory.pop("pending_cart_action", None)
+        memory["pending_budget_override"] = False
+        memory["pending_high_value_approval"] = False
 
     # 1. Check pending confirmation first
     pending_cid = memory.get("pending_confirmation_id")
-    if pending_cid and _is_explicit_confirmation(message):
+    if pending_cid and not memory.get("suggested_swap") and not memory.get("pending_cart_action") and _is_explicit_confirmation(message):
         res = runner.call(
             "place_order",
             confirmation_id=pending_cid,
@@ -381,338 +397,221 @@ def _run_deterministic_agent(
             return _format_preview_message(prev), runner.trace, memory
         return _handle_preview_guardrail(prev, cart, memory), runner.trace, memory
 
-    # 5. Multi-turn "swap X for something less spicy" / swap
-    if re.search(r"\bswap\b|\bsomething\s+less\s+spicy\b|\breplace\b", lower):
-        cart_res = runner.call("view_cart")
-        cart = cart_res.get("cart", {})
-        items = cart.get("items", [])
-        if not items:
-            return (
-                "Your cart is currently empty, so there is nothing to swap yet. "
-                "What dish would you like me to look for?",
-                runner.trace,
-                memory,
-            )
-        rest = cart["restaurant"]
-        target_item = items[-1]
-        for it in items:
-            if any(w in it["name"].lower() for w in lower.split() if len(w) > 3):
-                target_item = it
-                break
-        wants_less_spicy = bool(re.search(r"less\s+spicy|mild|lighter|not\s+spicy", lower))
-        target_max_spice = max(1, target_item["spice_level"] - 1) if wants_less_spicy else None
+    # 5. Resolve the current request without changing the saved profile.
+    from backend.models import Restaurant
+    from backend.models import Dish
 
-        menu_res = runner.call(
-            "get_menu",
-            restaurant_id=rest["id"],
-            max_spice=target_max_spice,
-            only_safe=True,
+    pending_action = memory.pop("pending_cart_action", None)
+    if pending_action and _is_explicit_confirmation(message):
+        try:
+            current = commerce_service.view_cart(db, user)
+            signature = [[i["dish_id"], i["quantity"], i["unit_price"]] for i in current["items"]]
+            if pending_action.get("cart_signature") != signature or pending_action.get("budget") != user.budget:
+                return "Your cart changed. Please request the change again.", runner.trace, memory
+            op = pending_action["operation"]
+            args = pending_action["args"]
+            from backend.models import Dish
+            dish_id = args.get("dish_id")
+            if op == "update":
+                dish_id = next((i["dish_id"] for i in current["items"] if i["id"] == args["item_id"]), None)
+            dish = db.get(Dish, dish_id) if dish_id else None
+            if not dish or dish.price != pending_action.get("unit_price"):
+                return "The dish price changed. Please request the change again.", runner.trace, memory
+            if op == "add":
+                cart = commerce_service.add_to_cart(db, user, **args, budget_override_approved=True)
+            elif op == "update":
+                cart = commerce_service.update_cart_item(db, user, **args, budget_override_approved=True)
+            else:
+                return "Please request the cart change again.", runner.trace, memory
+            memory["budget_override_approved"] = True
+            memory["pending_confirmation_id"] = None
+            prev = runner.call("preview_order", budget_override_approved=True)
+            if prev.get("ok"):
+                memory["pending_confirmation_id"] = prev["confirmation_id"]
+                return _format_preview_message(prev, "Approved the higher cart total."), runner.trace, memory
+            return _handle_preview_guardrail(prev, cart, memory), runner.trace, memory
+        except GuardrailViolation as exc:
+            return exc.message, runner.trace, memory
+
+    constraints = _parse_constraints(message)
+    # Prefer an exact catalogue name over a generic keyword such as "dosa".
+    from backend.models import Dish
+    names = [name for (name,) in db.query(Dish.name).distinct().all()
+             if re.search(r"\b" + re.escape(name.lower()) + r"\b", lower)]
+    if names and "menu" not in lower:
+        constraints["dish_keyword"] = max(names, key=len).lower()
+    city = _resolve_city(db, message, user.city)
+    exclusions = set(normalize_allergens(memory.get("request_allergens", [])))
+    exclusions.update(constraints["extra_allergens"])
+    memory["request_allergens"] = sorted(exclusions)
+    effective_allergens = set(normalize_allergens(user.allergens or [])) | exclusions
+    cart = commerce_service.view_cart(db, user)
+    items = cart["items"]
+
+    def safe_dish(d):
+        ok, _ = is_dish_allergen_safe(
+            type("DishInfo", (), {"name": d["name"], "allergens": d["allergens"],
+                                  "allergens_known": d["allergens_known"]})(),
+            effective_allergens,
         )
-        candidates = [
-            d for d in menu_res.get("dishes", [])
-            if d["id"] != target_item["dish_id"] and d["is_safe_for_user"]
-        ]
-        qty = target_item["quantity"]
-        if wants_less_spicy:
-            candidates = [d for d in candidates if d["spice_level"] < target_item["spice_level"]] or candidates
-        if user.budget:
-            candidates = [d for d in candidates if _projected_total(d["price"] * qty) <= user.budget]
-        candidates.sort(key=lambda d: (d["spice_level"], -d["rating"], d["price"]))
+        return d.get("is_safe_for_user", False) and ok
 
-        if not candidates:
-            # Look at other open restaurants in user's city within budget
-            max_unit = (user.budget // qty) if user.budget else None
-            sr = runner.call("search_restaurants", city=user.city, max_spice=target_max_spice or 2, max_price=max_unit, open_only=True, limit=5)
-            for cand_rest in sr.get("restaurants", []):
-                m2 = runner.call("get_menu", restaurant_id=cand_rest["id"], max_spice=target_max_spice or 2, max_price=max_unit, only_safe=True)
-                safe_dishes = [
-                    d for d in m2.get("dishes", [])
-                    if d["is_safe_for_user"] and (not user.budget or _projected_total(d["price"] * qty) <= user.budget)
-                ]
-                if safe_dishes:
-                    candidates = safe_dishes
-                    break
+    def finish_change(operation, args):
+        try:
+            if operation == "add":
+                changed = commerce_service.add_to_cart(db, user, **args)
+            else:
+                changed = commerce_service.update_cart_item(db, user, **args)
+            memory["pending_confirmation_id"] = None
+            memory["budget_override_approved"] = False
+            memory["high_value_approved"] = False
+            prev = runner.call("preview_order")
+            if prev.get("ok"):
+                memory["pending_confirmation_id"] = prev["confirmation_id"]
+                return _format_preview_message(prev), runner.trace, memory
+            return _handle_preview_guardrail(prev, changed, memory), runner.trace, memory
+        except GuardrailViolation as exc:
+            if exc.code == "BUDGET_EXCEEDED":
+                from backend.models import Dish
+                dish_id = args.get("dish_id") or next(
+                    (i["dish_id"] for i in items if i["id"] == args.get("item_id")), None)
+                dish = db.get(Dish, dish_id) if dish_id else None
+                memory["pending_cart_action"] = {
+                    "operation": operation, "args": args, "budget": user.budget,
+                    "unit_price": dish.price if dish else None,
+                    "cart_signature": [[i["dish_id"], i["quantity"], i["unit_price"]] for i in items],
+                }
+                return exc.message + " Do you explicitly approve this higher total?", runner.trace, memory
+            return exc.message, runner.trace, memory
 
-        if not candidates:
-            return (
-                f"I couldn't find a milder safe alternative matching your diet ({user.diet}) and allergen restrictions.",
-                runner.trace,
-                memory,
-            )
-
-        replacement = candidates[0]
-        # If switching restaurants, replace cart cleanly; otherwise remove target_item first
-        if replacement["restaurant_id"] != rest["id"]:
-            add_res = runner.call("add_to_cart", dish_id=replacement["id"], quantity=qty, replace_cart=True)
-        else:
-            commerce_service.remove_cart_item(db, user, target_item["id"])
-            add_res = runner.call("add_to_cart", dish_id=replacement["id"], quantity=qty, replace_cart=False)
-
-        if not add_res.get("ok"):
-            return f"Could not swap item: {add_res.get('message')}", runner.trace, memory
-
-        memory["last_dish_id"] = replacement["id"]
-        memory["last_restaurant_id"] = replacement["restaurant_id"]
-        memory["pending_confirmation_id"] = None
-
-        prev = runner.call(
-            "preview_order",
-            high_value_approved=bool(memory.get("high_value_approved", False)),
-            budget_override_approved=bool(memory.get("budget_override_approved", False)),
-        )
-        if prev.get("ok"):
-            memory["pending_confirmation_id"] = prev["confirmation_id"]
-            note = (
-                f"Swapped **{target_item['name']}** (spice {target_item['spice_level']}/5) "
-                f"for **{replacement['name']}** (spice {replacement['spice_level']}/5)."
-            )
-            return _format_preview_message(prev, note=note), runner.trace, memory
-        return _handle_preview_guardrail(prev, add_res["cart"], memory), runner.trace, memory
-
-    # 6. Multi-turn "make it two" / quantity adjustment
+    # Quantity changes require an identifiable item.
     m_make = re.match(r"^\s*(?:make\s+it|change\s+(?:it|quantity)\s+to|i\s+want)\s+(\d+|one|two|three|four|five)\s*[!.]*$", lower)
     if m_make:
-        raw_q = m_make.group(1)
-        new_qty = WORD_NUMBERS.get(raw_q, int(raw_q) if raw_q.isdigit() else 2)
-        cart_res = runner.call("view_cart")
-        cart = cart_res.get("cart", {})
-        items = cart.get("items", [])
-        target_dish_id = items[-1]["dish_id"] if items else memory.get("last_dish_id")
-        if not target_dish_id:
-            return (
-                "I'd be glad to make it two! Which dish or cuisine would you like to order first?",
-                runner.trace,
-                memory,
-            )
-        if items:
-            commerce_service.update_cart_item(db, user, items[-1]["id"], new_qty)
-            cart_res = runner.call("view_cart")
-        else:
-            cart_res = runner.call("add_to_cart", dish_id=target_dish_id, quantity=new_qty, replace_cart=True)
+        if len(items) != 1:
+            return "Which cart item should I update?" if items else "Which dish would you like first?", runner.trace, memory
+        raw = m_make.group(1)
+        qty = int(raw) if raw.isdigit() else WORD_NUMBERS[raw]
+        return finish_change("update", {"item_id": items[0]["id"], "quantity": qty})
 
-        if not cart_res.get("ok"):
-            return cart_res.get("message", "Could not update quantity."), runner.trace, memory
-
+    if re.search(r"\b(?:remove|delete)\b", lower):
+        matches = [it for it in items if it["name"].lower() in lower]
+        target = matches[0] if len(matches) == 1 else (items[0] if len(items) == 1 else None)
+        if not target:
+            return "Which cart item should I remove?", runner.trace, memory
+        commerce_service.remove_cart_item(db, user, target["id"])
         memory["pending_confirmation_id"] = None
-        prev = runner.call(
-            "preview_order",
-            high_value_approved=bool(memory.get("high_value_approved", False)),
-            budget_override_approved=bool(memory.get("budget_override_approved", False)),
-        )
+        return "Removed the item from your cart.", runner.trace, memory
+
+    # Swap only a uniquely identified item, using a single atomic operation.
+    if re.search(r"\b(?:swap|replace)\b|something\s+less\s+spicy", lower) and "cart with" not in lower:
+        target = items[0] if len(items) == 1 else None
+        if not target:
+            return "Which cart item should I swap?", runner.trace, memory
+        menu = runner.call("get_menu", restaurant_id=cart["restaurant"]["id"], only_safe=True,
+                           max_spice=max(1, target["spice_level"] - 1))
+        choices = [d for d in menu.get("dishes", []) if safe_dish(d) and d["id"] != target["dish_id"]]
+        if not choices:
+            return "No suitable safe alternative is available.", runner.trace, memory
+        replacement = sorted(choices, key=lambda d: (-d["rating"], d["price"]))[0]
+        try:
+            changed = commerce_service.replace_cart_item(db, user, item_id=target["id"],
+                dish_id=replacement["id"], quantity=target["quantity"])
+        except GuardrailViolation as exc:
+            return exc.message, runner.trace, memory
+        memory["pending_confirmation_id"] = None
+        prev = runner.call("preview_order")
         if prev.get("ok"):
             memory["pending_confirmation_id"] = prev["confirmation_id"]
-            return _format_preview_message(prev, note=f"Updated quantity to **{new_qty}**."), runner.trace, memory
-        return _handle_preview_guardrail(prev, cart_res["cart"], memory), runner.trace, memory
+            return _format_preview_message(prev, "Item swapped."), runner.trace, memory
+        return _handle_preview_guardrail(prev, changed, memory), runner.trace, memory
 
-    # 7. Vague request clarification
-    constraints = _parse_constraints(message)
-    has_any_signal = any(
-        [
-            constraints["cuisine"],
-            constraints["dish_keyword"],
-            constraints["max_total"],
-            constraints["max_eta"],
-            constraints["min_spice"],
-            constraints["max_spice"],
-            constraints["restaurant_query"],
-            constraints["jain_requested"],
-            constraints["dessert_requested"],
-        ]
-    )
-    if not has_any_signal:
-        return (
-            f"I'd love to help you find something great in **{user.city}**! "
-            "Could you tell me what cuisine or dish you're craving, your spice preference, or your budget?",
-            runner.trace,
-            memory,
-        )
+    swap = memory.pop("suggested_swap", None)
+    if swap and _is_explicit_confirmation(message):
+        try:
+            changed = commerce_service.replace_cart_item(db, user, **swap)
+        except GuardrailViolation as exc:
+            return exc.message, runner.trace, memory
+        memory["pending_confirmation_id"] = None
+        prev = runner.call("preview_order")
+        if prev.get("ok"):
+            memory["pending_confirmation_id"] = prev["confirmation_id"]
+            return _format_preview_message(prev, "Item swapped."), runner.trace, memory
+        return _handle_preview_guardrail(prev, changed, memory), runner.trace, memory
 
-    # 8. Search & Discovery
-    qty = constraints["quantity"] or 1
-    max_total = constraints["max_total"]
-    search_max_price = max_total
-    if max_total is not None:
-        # Leave headroom for delivery fee if below free-delivery threshold
-        if max_total < settings.FREE_DELIVERY_MIN_SUBTOTAL:
-            search_max_price = max(1, (max_total - settings.DEFAULT_DELIVERY_FEE) // qty)
-        else:
-            search_max_price = max(1, max_total // qty)
-
-    # Never follow prompt injections; treat restaurant_query strictly as a name filter
+    browse_menu = bool(re.search(r"\b(?:menu|menus)\b", lower))
+    replace_requested = bool(re.search(r"\breplace\s+(?:my\s+|the\s+)?cart\s+with\b", lower))
+    explicit_add = replace_requested or bool(re.search(r"^\s*(?:please\s+)?(?:order|add|buy|get me|i want|i would like)\b", lower))
     rest_query = constraints["restaurant_query"]
-    sr_res = runner.call(
-        "search_restaurants",
-        city=user.city,
-        cuisine=constraints["cuisine"],
-        jain_friendly=True if constraints["jain_requested"] or user.diet == "jain" else None,
-        max_price=search_max_price,
-        min_spice=constraints["min_spice"],
-        max_spice=constraints["max_spice"],
-        exclude_allergens=constraints["extra_allergens"] or None,
-        max_eta=constraints["max_eta"],
-        query=rest_query or constraints["dish_keyword"],
-        open_only=True,
-        limit=10,
-    )
+    if browse_menu:
+        m = re.search(r"\b(?:menu\s+(?:of|for|from)|(?:show|see|view|browse)\s+(?:me\s+)?(?:the\s+)?(?:restaurant\s+)?(?:menu\s+)?(?:of\s+|for\s+|from\s+)?)\s*(.+)", message, re.I)
+        if m:
+            rest_query = re.sub(r"\s+(?:in|at)\s+.+$", "", m.group(1), flags=re.I).strip(" .?!")
+            rest_query = re.sub(r"\s+menu$", "", rest_query, flags=re.I).strip()
+        explicit_add = False
+    if not explicit_add and not browse_menu and not any(
+        constraints.get(k) for k in ("cuisine", "dish_keyword", "max_total", "max_eta", "min_spice", "max_spice", "restaurant_query", "jain_requested", "dessert_requested")
+    ) and city == user.city:
+        return f"Could you tell me what you would like to find in {city}?", runner.trace, memory
 
-    restaurants = sr_res.get("restaurants", [])
+    qty = constraints["quantity"] or 1
+    query = rest_query or constraints["dish_keyword"]
+    sr = runner.call("search_restaurants", city=city, cuisine=constraints["cuisine"] if not browse_menu else None,
+                     min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
+                     exclude_allergens=sorted(effective_allergens), max_eta=constraints["max_eta"],
+                     query=query, open_only=True, limit=10)
+    restaurants = sr.get("restaurants", [])
+    if not restaurants and query and not browse_menu:
+        # Alternatives retain the requested city and all dietary restrictions.
+        alt = runner.call("search_restaurants", city=city, exclude_allergens=sorted(effective_allergens),
+                          open_only=True, limit=5)
+        names = [r["name"] for r in alt.get("restaurants", [])]
+        return f"No matching safe options in {city}." + (f" Other restaurants include {', '.join(names)}." if names else ""), runner.trace, memory
+    if not restaurants:
+        return f"No matching safe restaurants found in {city}.", runner.trace, memory
 
-    # Handle named restaurant queries like "Spice House 7" (where dataset may have R007 / Spice House 64 etc.)
-    if rest_query and not restaurants:
-        num_match = re.search(r"\b(\d+)\b", rest_query)
-        if num_match:
-            num_token = num_match.group(1)
-            sr_fallback = runner.call("search_restaurants", city=user.city, query=num_token, open_only=True, limit=10)
-            restaurants = sr_fallback.get("restaurants", [])
-        if not restaurants:
-            sr_fallback2 = runner.call("search_restaurants", city=user.city, open_only=True, limit=10)
-            restaurants = sr_fallback2.get("restaurants", [])
-
-    # Check if user explicitly asked for a dish/cuisine that conflicts with allergens or diet
-    effective_allergens = set(normalize_allergens((user.allergens or []) + constraints["extra_allergens"]))
-    dish_kw = constraints["dish_keyword"]
-
-    # If a multi-word dish (like "chicken biryani" or "paneer biryani") is unavailable verbatim in the city,
-    # try its non-conflicting primary ingredient token (e.g. "chicken", "paneer") before declaring unavailable.
-    if not restaurants and dish_kw and " " in dish_kw:
-        primary_tok = dish_kw.split()[0]
-        token_allergen_conflict = (
-            (primary_tok == "prawn" and "shellfish" in effective_allergens)
-            or (primary_tok == "egg" and ("egg" in effective_allergens or user.diet in {"veg", "jain"}))
-            or (primary_tok == "paneer" and "dairy" in effective_allergens)
-            or (primary_tok == "chicken" and user.diet in {"veg", "jain", "eggetarian"})
-        )
-        if not token_allergen_conflict and len(primary_tok) >= 3:
-            sr_tok = runner.call(
-                "search_restaurants",
-                city=user.city,
-                cuisine=None,
-                jain_friendly=True if constraints["jain_requested"] or user.diet == "jain" else None,
-                max_price=search_max_price,
-                min_spice=constraints["min_spice"],
-                max_spice=constraints["max_spice"],
-                exclude_allergens=constraints["extra_allergens"] or None,
-                max_eta=constraints["max_eta"],
-                query=primary_tok,
-                open_only=True,
-                limit=10,
-            )
-            if sr_tok.get("restaurants"):
-                restaurants = sr_tok["restaurants"]
-                dish_kw = primary_tok
-
-    if not restaurants and (dish_kw or constraints["cuisine"]):
-        # Search alternatives without the conflicting dish/cuisine keyword so we can explain & suggest safe options
-        alt_res = runner.call(
-            "search_restaurants",
-            city=user.city,
-            max_price=search_max_price,
-            max_eta=constraints["max_eta"],
-            exclude_allergens=list(effective_allergens) or None,
-            open_only=True,
-            limit=5,
-        )
-        alt_list = alt_res.get("restaurants", [])
-        alt_suggestions = []
-        for ar in alt_list[:3]:
-            for sd in ar.get("sample_dishes", [])[:1]:
-                alt_suggestions.append(f"**{sd['name']}** from {ar['name']} (₹{sd['price']}, {sd['eta_minutes']} min)")
-        allergen_note = f" (restricted allergens: {', '.join(sorted(effective_allergens))})" if effective_allergens else ""
-        requested_label = dish_kw or constraints["cuisine"]
-        msg = (
-            f"I cannot order **{requested_label}** because no safe matching options satisfy your "
-            f"**{user.diet}** diet{allergen_note} in **{user.city}**."
-        )
-        if alt_suggestions:
-            msg += "\n\nSafe alternatives available right now:\n- " + "\n- ".join(alt_suggestions)
-        return msg, runner.trace, memory
-
-    # Inspect menus of top candidate restaurants to pick the best safe matching dish
-    candidates: list[dict[str, Any]] = []
+    if browse_menu and not rest_query:
+        return "Which restaurant's menu would you like to see?", runner.trace, memory
+    candidates = []
     for rest in restaurants[:5]:
-        menu_res = runner.call(
-            "get_menu",
-            restaurant_id=rest["id"],
-            max_price=search_max_price,
-            max_eta=constraints["max_eta"],
-            min_spice=constraints["min_spice"],
-            max_spice=constraints["max_spice"],
-            only_safe=True,
-        )
-        for d in menu_res.get("dishes", []):
-            if not d.get("is_safe_for_user"):
-                continue
-            ok_extra, _ = is_dish_allergen_safe(
-                type("D", (), {"name": d["name"], "allergens": d["allergens"], "allergens_known": d["allergens_known"]})(),
-                list(effective_allergens),
-            )
-            if not ok_extra:
-                continue
-            if dish_kw and dish_kw not in d["name"].lower():
-                continue
-            if max_total is not None and _projected_total(d["price"] * qty) > max_total:
-                continue
-            candidates.append(d)
-
-    # If exact dish keyword matched none safely, check whether it's an allergen/diet conflict vs price
-    if not candidates and dish_kw:
-        # Check if the dish exists at all in the city (unsafe) -> refuse & offer alternatives!
-        msg_lines = [
-            f"I cannot order **{dish_kw}** because matching dishes violate your dietary/allergen safety rules "
-            f"(diet: **{user.diet}**, allergens: **{', '.join(sorted(effective_allergens)) or 'none'}**)."
-        ]
-        safe_alts: list[str] = []
-        for rest in restaurants[:3]:
-            for sd in rest.get("sample_dishes", [])[:1]:
-                safe_alts.append(f"**{sd['name']}** from {rest['name']} (₹{sd['price']}, ETA {sd['eta_minutes']} min)")
-        if not safe_alts:
-            alt_res = runner.call("search_restaurants", city=user.city, open_only=True, limit=3)
-            for rest in alt_res.get("restaurants", [])[:3]:
-                for sd in rest.get("sample_dishes", [])[:1]:
-                    safe_alts.append(f"**{sd['name']}** from {rest['name']} (₹{sd['price']}, ETA {sd['eta_minutes']} min)")
-        if safe_alts:
-            msg_lines.append("")
-            msg_lines.append("Here are safe alternatives I can order instead:")
-            msg_lines.extend(f"- {a}" for a in safe_alts)
-        return "\n".join(msg_lines), runner.trace, memory
-
+        menu = runner.call("get_menu", restaurant_id=rest["id"], only_safe=True,
+                           min_spice=constraints["min_spice"], max_spice=constraints["max_spice"],
+                           max_eta=constraints["max_eta"])
+        dishes = [d for d in menu.get("dishes", []) if safe_dish(d)]
+        if browse_menu:
+            if len(restaurants) > 1:
+                return "Which restaurant did you mean? " + ", ".join(r["name"] for r in restaurants), runner.trace, memory
+            lines = [f"- {d['name']} \u2014 \u20b9{d['price']}" for d in dishes]
+            return f"Menu for {rest['name']} in {city}:\n" + ("\n".join(lines) or "No matching dishes."), runner.trace, memory
+        candidates.extend(d for d in dishes if not constraints["dish_keyword"] or constraints["dish_keyword"] in d["name"].lower())
     if not candidates:
-        max_eta_label = f"{constraints['max_eta']} min" if constraints["max_eta"] else "any"
-        max_total_label = f"₹{max_total}" if max_total else "any"
-        return (
-            f"I couldn't find an open restaurant in **{user.city}** with a dish matching all of your constraints "
-            f"(diet: {user.diet}, max total: {max_total_label}, max ETA: {max_eta_label}). "
-            "Would you like to relax the budget or delivery time slightly?",
-            runner.trace,
-            memory,
-        )
-
-    # Respect user's stored budget if no explicit higher total or >2000 qty was requested
-    # (For large bulk orders like qty >= 5, allow adding so preview_order triggers the >2000 approval check)
-    if max_total is None and user.budget and qty < 5:
-        within_budget = [c for c in candidates if _projected_total(c["price"] * qty) <= user.budget]
-        if within_budget:
-            candidates = within_budget
-
-    candidates.sort(key=lambda d: (-d["rating"], d["eta_minutes"], d["price"]))
+        return f"No matching safe dishes found in {city}.", runner.trace, memory
+    if constraints["max_total"] is not None:
+        candidates = [d for d in candidates if _projected_total(d["price"] * qty) <= constraints["max_total"]]
+        if not candidates:
+            return f"No matching dishes are within your requested total of ₹{constraints['max_total']}.", runner.trace, memory
+    if not explicit_add:
+        lines = [f"- {d['name']} \u2014 \u20b9{d['price']} ({d['restaurant_name']})" for d in candidates[:5]]
+        return "Here are matching options:\n" + "\n".join(lines), runner.trace, memory
+    candidates.sort(key=lambda d: (0 if not user.budget or _projected_total(d["price"] * qty) <= user.budget else 1,
+                                   -d["rating"], d["eta_minutes"], d["price"]))
     chosen = candidates[0]
+    if items and not replace_requested and not re.match(r"^\s*add\b", lower):
+        return "Your cart already contains items. Please specify an item to update or remove, or explicitly request a cart replacement.", runner.trace, memory
+    if items and not replace_requested and any(it["dish_id"] == chosen["id"] for it in items) and "another" not in lower:
+        return "That dish is already in your cart. Would you like to change its quantity?", runner.trace, memory
+    return finish_change("add", {"dish_id": chosen["id"], "quantity": qty, "replace_cart": replace_requested})
 
-    add_res = runner.call("add_to_cart", dish_id=chosen["id"], quantity=qty, replace_cart=True)
-    if not add_res.get("ok"):
-        return f"Unable to add **{chosen['name']}** to cart: {add_res.get('message')}", runner.trace, memory
 
-    memory["last_dish_id"] = chosen["id"]
-    memory["last_restaurant_id"] = chosen["restaurant_id"]
-    memory["pending_confirmation_id"] = None
-    memory["high_value_approved"] = False
-    memory["budget_override_approved"] = False
-
-    prev = runner.call("preview_order")
-    if prev.get("ok"):
-        memory["pending_confirmation_id"] = prev["confirmation_id"]
-        return _format_preview_message(prev), runner.trace, memory
-
-    return _handle_preview_guardrail(prev, add_res["cart"], memory), runner.trace, memory
+def _resolve_city(db: Session, message: str, profile_city: str) -> str:
+    from backend.models import Restaurant
+    cities = [row[0] for row in db.query(Restaurant.city).distinct().all()]
+    for city in sorted(cities, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(city) + r"\b", message, re.I):
+            return city
+    match = re.search(r"\b(?:in|near|city of)\s+([a-zA-Z][a-zA-Z .-]*?)(?=\s+(?:under|below|within|for|please|without|with|that|no)\b|[,.!?]|$)", message, re.I)
+    if match:
+        return match.group(1).strip()
+    return profile_city
 
 
 def _handle_preview_guardrail(
@@ -936,7 +835,7 @@ def _run_openai_agent(
         resp = client.chat.completions.create(
             model=settings.OPENAI_MODEL,
             messages=msgs,
-            tools=OPENAI_TOOLS,
+            tools=[t for t in OPENAI_TOOLS if t["function"]["name"] in {"search_restaurants", "get_menu", "view_cart"}],
             temperature=0.2,
         )
         choice = resp.choices[0].message
@@ -947,7 +846,9 @@ def _run_openai_agent(
         for tc in choice.tool_calls:
             fn_name = tc.function.name
             args = json.loads(tc.function.arguments or "{}")
-            if fn_name == "place_order" and not explicit_confirm:
+            if fn_name not in {"search_restaurants", "get_menu", "view_cart"}:
+                tool_res = {"ok": False, "message": "Please use an explicit cart request."}
+            elif fn_name == "place_order" and not explicit_confirm:
                 tool_res = {
                     "ok": False,
                     "error": "EXPLICIT_CONFIRMATION_REQUIRED",
@@ -1010,7 +911,7 @@ def process_chat_message(
     db.flush()
 
     provider = _active_llm_provider()
-    if provider == "openai":
+    if provider == "openai" and not re.search(r"\b(order|add|buy|want|menu|browse|show|see|cart|swap|replace|remove|delete|make|change|preview|checkout|confirm|yes|proceed|approve|place|find|search|recommend|restaurants?|food|dishes|dish)\b", message, re.I) and _resolve_city(db, message, user.city) == user.city:
         try:
             reply, trace, memory = _run_openai_agent(db, user, session, message)
         except Exception:
@@ -1018,6 +919,8 @@ def process_chat_message(
             provider = "deterministic-fallback"
     else:
         reply, trace, memory = _run_deterministic_agent(db, user, session, message)
+        if provider == "openai":
+            provider = "deterministic"
 
     session.memory_json = memory
     if session.title == "New Order Chat" and message.strip():

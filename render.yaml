@@ -2,15 +2,20 @@ services:
   - type: web
     name: twiggy-genie-backend
     runtime: python
-    buildCommand: pip install -r requirements.txt && python -m backend.seed
+    buildCommand: pip install -r requirements.txt
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
       - key: JWT_SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
-        value: sqlite:///./twiggy.db
+        fromDatabase:
+          name: twiggy-genie-db
+          property: connectionString
       - key: LLM_PROVIDER
         value: auto
       - key: CORS_ORIGINS
         value: "*"
+databases:
+  - name: twiggy-genie-db
+    plan: 0.1c-256mb
