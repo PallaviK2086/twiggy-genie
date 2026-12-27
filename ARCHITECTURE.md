@@ -68,6 +68,35 @@ Genie supports OpenAI-compatible tool-calling (`LLM_PROVIDER=openai` / `auto` wh
 - Asks concise clarifying questions when context is missing (`"something nice"`, `"make it two"` on empty cart)
 - Always displays the itemized summary and asks `"Would you like me to place this order?"` before invoking `place_order`
 
+### Optional assistant features
+
+- **Preference memory** — `_usual_dish` in `backend/agent.py` counts dish and
+  restaurant pairs in the current user's non-cancelled orders. It resolves
+  “my usual” requests, asks on ties or missing history, and sends the selected
+  catalogue dish through the existing filtering, cart and preview flow.
+- **Hinglish** — `_normalize_hinglish` translates a limited set of Roman Hindi
+  food expressions into the existing deterministic intent parser. Unsupported
+  `bina` exclusions require clarification. Confirmation phrases are unchanged.
+- **Meal suggestions** — `_meal_period` converts UTC to Indian local time
+  (UTC+05:30) for “what should I eat now” and recognizes explicit meal periods.
+  Dish-name patterns select candidate breakfast, lunch, snack and dinner
+  suggestions, subject to the existing filters. These are heuristics because
+  the catalogue has no meal-period field.
+- **Voice** — `frontend/src/components/VoiceControls.tsx` detects browser speech
+  recognition and synthesis APIs. Recognition fills the editable draft without
+  sending it, and playback reads the last reply on request. Microphone access
+  requires permission and browser support. Recognition may use an online
+  browser service. Unsupported or denied input falls back to typing. Browser
+  microphone capture and playback have not been verified interactively.
+- **Order updates** — `frontend/src/App.tsx` polls the existing tracking API
+  every five seconds while an active order is in progress. Status changes
+  appear as temporary chat notices. This uses polling, with no SSE or WebSocket
+  subscription for tracking.
+- **Chat streaming** — `/api/chat` with streaming enabled emits tool-call
+  events, reply chunks and a final payload. The frontend renders the trace
+  and reply. The backend currently computes the response before emitting events.
+- **Deferred** — Weather suggestions and group ordering are not implemented.
+
 ## 6. Data Model
 
 The SQLAlchemy schema in `backend/models.py` contains these core entities:

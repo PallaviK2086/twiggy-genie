@@ -243,6 +243,36 @@ Ambiguous or unstructured recommendations are marked unevaluable.
 
 ## Feature Implementation Status
 
+### Optional features
+
+- **Preference memory** uses the current user's non-cancelled order history to
+  resolve requests such as “order my usual from …”. Frequency is counted by
+  dish and restaurant across orders. Ties or missing history prompt for a dish.
+  The selected catalogue item still goes through the existing cart and preview
+  flow.
+- **Hinglish** supports a limited set of Roman Hindi food expressions such as
+  `mujhe`, `dikhao`, `order karo`, `teekha` and `bina moongfali`. Unsupported
+  `bina` exclusions prompt for clarification.
+- **Meal suggestions** use Indian local time (UTC+05:30) for breakfast, lunch,
+  snacks and dinner. Meal categories are inferred from catalogue dish names.
+- **Voice controls** use browser speech recognition to fill the editable chat
+  input and speech synthesis to read the last reply on request. Dictation does
+  not submit automatically. Recognition requires browser support and microphone
+  permission and may use a browser-provided online speech service. Unsupported
+  browsers or denied permissions fall back to typing. Speech voices and language
+  accuracy depend on the browser and device. Actual microphone capture and
+  playback were not verified interactively.
+- **Live order updates** poll the existing order endpoint every five seconds
+  for the active order and show status changes in the chat UI. These notices
+  are temporary. Tracking uses polling instead of a new SSE or WebSocket
+  subscription.
+- **Streaming and tool trace** use the existing chat event stream for tool-call
+  events, reply chunks and the final response. The UI displays the tool trace.
+  The backend currently computes the response before emitting these events.
+- **Weather suggestions and group ordering** are deferred.
+
+### Core features
+
 | Feature | Status |
 |---|---|
 | User authentication and profile preferences | Implemented |

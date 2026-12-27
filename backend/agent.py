@@ -1,6 +1,8 @@
 import json
 import re
 import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -16,7 +18,7 @@ from backend.guardrails import (
     normalize_allergens,
     sanitize_untrusted_text,
 )
-from backend.models import ChatMessage, ChatSession, User
+from backend.models import ChatMessage, ChatSession, Dish, Order, Restaurant, User
 
 EXPLICIT_CONFIRM_RE = re.compile(
     r"^\s*(?:(?:yes|yep|yeah)\s*,?\s*)?(?:"
@@ -48,6 +50,52 @@ WORD_NUMBERS = {
 }
 
 NONVEG_RE = re.compile(r"\bnon[\s_-]*veg(?:etarian)?\b", re.I)
+
+MEAL_PATTERNS = {
+    "breakfast": r"\b(?:idli|dosa|upma|poha|pongal|uttapam|paratha|omelette|oats)\b",
+    "lunch": r"\b(?:biryani|thali|curry|rice|roti|dal|meals?)\b",
+    "snacks": r"\b(?:samosa|chaat|vada|pakora|sandwich|pav|cutlet|momos?)\b",
+    "dinner": r"\b(?:biryani|thali|curry|rice|roti|dal|noodles|paneer)\b",
+}
+
+
+def _meal_period(message: str, now: datetime | None = None) -> str | None:
+    if re.search(r"^\s*(?:please\s+)?(?:order|add|buy|i want)\b|\bmenu\b", message, re.I):
+        return None
+    explicit = re.search(r"\b(breakfast|lunch|snacks?|dinner)\b", message, re.I)
+    if explicit:
+        return "snacks" if explicit.group(1).lower().startswith("snack") else explicit.group(1).lower()
+    if not re.search(r"\bwhat\s+(?:should|can)\s+i\s+eat\s+(?:now|today)\b", message, re.I):
+        return None
+    # The bundled catalogue covers Indian cities. Convert UTC explicitly on hosts
+    # whose local timezone differs from the catalogue's.
+    local = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=5, minutes=30)))
+    return ("breakfast" if 5 <= local.hour < 11 else "lunch" if 11 <= local.hour < 15
+            else "snacks" if local.hour < 18 or local.hour >= 23 else "dinner")
+
+
+def _normalize_hinglish(message: str) -> str:
+    """Translate a small set of Roman Hindi food expressions for the existing parser."""
+    if not re.search(r"\b(?:mujhe|chahiye|dikhao|dikhado|mangao|mangwao|karo|bina|teekha|tikha|khana|shakahari|maansahari)\b", message, re.I):
+        return message
+    text = message.lower()
+    exclusions = {"moongfali": "peanuts", "doodh": "dairy", "anda": "eggs",
+                  "peanuts": "peanuts", "dairy": "dairy"}
+    for hindi, english in exclusions.items():
+        text = re.sub(rf"\bbina\s+{hindi}(?:\s+ke)?\b", f"without {english}", text)
+    if re.search(r"\bbina\b", text):
+        return message
+    text = re.sub(r"\b(\d+)\s+se\s+kam\b", r"under \1", text)
+    for hindi, english in (("shakahari", "vegetarian"), ("maansahari", "non-veg"),
+                           ("teekha", "spicy"), ("tikha", "spicy"), ("khana", "food")):
+        text = re.sub(rf"\b{hindi}\b", english, text)
+    browse = bool(re.search(r"\b(?:dikhao|dikhado)\b", text))
+    ordering = bool(re.search(r"\b(?:mangao|mangwao)\b|\border\s+karo\b", text))
+    wants = bool(re.search(r"\bchahiye\b", text))
+    text = re.sub(r"\b(?:mujhe|chahiye|dikhao|dikhado|mangao|mangwao|karo)\b", " ", text)
+    text = re.sub(r"^\s*order\b", "", text).strip() if ordering else text.strip()
+    prefix = "show " if browse else "order " if ordering else "I want " if wants else ""
+    return prefix + re.sub(r"\s+", " ", text).strip()
 
 CUISINE_KEYWORDS = {
     "south indian": "South Indian",
@@ -364,6 +412,34 @@ def unique_recommendations(dishes: list[dict[str, Any]]) -> list[dict[str, Any]]
     return unique
 
 
+def _usual_dish(db: Session, user: User, message: str) -> tuple[str | None, str | None]:
+    """Resolve a usual from this user's non-cancelled orders."""
+    requested = re.search(r"\bfrom\s+(.+?)(?=\s+(?:under|without|with|in|please)\b|[,.!?]|$)", message, re.I)
+
+    def restaurant_key(name: str) -> str:
+        return re.sub(r"['’]s\b", "", name.lower()).strip()
+
+    restaurant_term = restaurant_key(requested.group(1)) if requested else None
+    counts = Counter()
+    orders = db.query(Order).filter(Order.user_id == user.id, Order.status != "CANCELLED").all()
+    for order in orders:
+        if restaurant_term and restaurant_term not in restaurant_key(order.restaurant.name):
+            continue
+        for dish_id in {item.get("dish_id") for item in (order.items_json or []) if isinstance(item, dict)}:
+            if dish_id:
+                counts[(order.restaurant_id, dish_id)] += 1
+    if not counts:
+        return None, "I couldn't find a usual in your order history for that request. Which dish would you like?"
+    top = counts.most_common()
+    if len(top) > 1 and top[0][1] == top[1][1]:
+        return None, "Your most frequent orders are tied. Which dish would you like?"
+    restaurant_id, dish_id = top[0][0]
+    dish = db.get(Dish, dish_id)
+    if not dish or dish.restaurant_id != restaurant_id:
+        return None, "Your usual is no longer in the catalogue. Which dish would you like?"
+    return dish_id, None
+
+
 def _terse_dish_request(message: str) -> tuple[str, int | None] | None:
     """Recognize a bare catalogue dish and an optional explicit quantity."""
     text = message.strip().lower().rstrip(".!")
@@ -389,6 +465,8 @@ def _run_deterministic_agent(
     runner = ToolRunner(db, user)
     memory = dict(session.memory_json or {})
     lower = message.strip().lower()
+    if re.search(r"\bbina\b", lower):
+        return "Please specify the ingredient to exclude in English so I can apply the restriction.", runner.trace, memory
     requested = _parse_constraints(message)["extra_allergens"]
     memory["request_allergens"] = sorted(set(normalize_allergens(memory.get("request_allergens", []))) | set(requested))
     if _is_explicit_confirmation(message) or re.match(r"^(?:view|show|check)\s+(?:my\s+)?cart|^(?:preview|checkout)\b", lower):
@@ -546,7 +624,14 @@ def _run_deterministic_agent(
         except GuardrailViolation as exc:
             return exc.message, runner.trace, memory
 
-    constraints = _merge_request_constraints(_parse_constraints(message), memory)
+    current_constraints = _parse_constraints(message)
+    meal = _meal_period(message) if not (current_constraints["dish_keyword"] or current_constraints["food_terms"]) else None
+    if meal:
+        previous = dict(memory.get("request_constraints") or {})
+        for key in ("dish_keyword", "cuisine", "food_terms"):
+            previous.pop(key, None)
+        memory["request_constraints"] = previous
+    constraints = _merge_request_constraints(current_constraints, memory)
     # Prefer an exact catalogue name over a generic keyword such as "dosa".
     from backend.models import Dish
     name_search = NONVEG_RE.sub(" ", lower).strip()
@@ -554,6 +639,15 @@ def _run_deterministic_agent(
              if re.search(r"\b" + re.escape(name.lower()) + r"\b", name_search)]
     if names and "menu" not in lower:
         constraints["dish_keyword"] = max(names, key=len).lower()
+    usual_dish_id = None
+    usual_name = None
+    if re.search(r"\bmy\s+usual\b", lower):
+        usual_dish_id, reason = _usual_dish(db, user, message)
+        if reason:
+            return reason, runner.trace, memory
+        usual_name = db.get(Dish, usual_dish_id).name
+        constraints["dish_keyword"] = None
+        constraints["cuisine"] = None
     explicit_city = _resolve_city(db, message, "")
     if explicit_city:
         memory["request_city"] = explicit_city
@@ -668,6 +762,8 @@ def _run_deterministic_agent(
     terse = _terse_dish_request(message)
     replace_requested = bool(re.search(r"\breplace\s+(?:my\s+|the\s+)?cart\s+with\b", lower))
     explicit_add = replace_requested or bool(re.search(r"^\s*(?:please\s+)?(?:order|add|buy|get me|i want|i would like)\b", lower))
+    if meal:
+        explicit_add = False
     if terse:
         constraints["dish_keyword"] = terse[0]
         # A quantity makes the request actionable. A bare dish name needs clarification.
@@ -675,14 +771,14 @@ def _run_deterministic_agent(
         constraints["quantity"] = terse[1]
     if re.search(r"\b(?:recommend(?:ations)?|suggest(?:ions)?|browse|show|see|do\s+not\s+order)\b", lower):
         explicit_add = False
-    rest_query = constraints["restaurant_query"]
+    rest_query = None if usual_dish_id else constraints["restaurant_query"]
     if browse_menu:
         m = re.search(r"\b(?:menu\s+(?:of|for|from)|(?:show|see|view|browse)\s+(?:me\s+)?(?:the\s+)?(?:restaurant\s+)?(?:menu\s+)?(?:of\s+|for\s+|from\s+)?)\s*(.+)", message, re.I)
         if m:
             rest_query = re.sub(r"\s+(?:in|at)\s+.+$", "", m.group(1), flags=re.I).strip(" .?!")
             rest_query = re.sub(r"\s+menu$", "", rest_query, flags=re.I).strip()
         explicit_add = False
-    if not explicit_add and not browse_menu and not any(
+    if not explicit_add and not browse_menu and not meal and not any(
         constraints.get(k) for k in ("cuisine", "dish_keyword", "diet_mode", "food_terms", "max_total", "max_eta", "min_spice", "max_spice", "restaurant_query", "jain_requested", "dessert_requested")
     ) and city == user.city:
         return f"Could you tell me what you would like to find in {city}?", runner.trace, memory
@@ -695,7 +791,7 @@ def _run_deterministic_agent(
         max_unit -= 1
     if max_unit is not None and max_unit <= 0:
         return "No dishes fit the requested delivered total.", runner.trace, memory
-    query = rest_query or constraints["dish_keyword"]
+    query = usual_name or rest_query or constraints["dish_keyword"]
     sr = runner.call("search_restaurants", city=city, cuisine=constraints["cuisine"] if not browse_menu else None,
                      veg_only=True if constraints["veg_requested"] else None, max_price=max_unit,
                      jain_friendly=True if constraints["jain_requested"] else None,
@@ -733,6 +829,8 @@ def _run_deterministic_agent(
             lines = [f"- {d['name']} \u2014 \u20b9{d['price']}" for d in dishes]
             return f"Menu for {rest['name']} in {city}:\n" + ("\n".join(lines) or "No matching dishes."), runner.trace, memory
         candidates.extend(d for d in dishes
+                          if (not meal or re.search(MEAL_PATTERNS[meal], d["name"], re.I))
+                          if (not usual_dish_id or d["id"] == usual_dish_id)
                           if (not terse or re.sub(r"\s*\((?:regular|large|special|combo)\)\s*$", "", d["name"].lower()).strip() == terse[0])
                           if (constraints["min_spice"] is None or d["spice_level"] >= constraints["min_spice"])
                           and (constraints["max_spice"] is None or d["spice_level"] <= constraints["max_spice"])
@@ -1096,16 +1194,18 @@ def process_chat_message(
     db.flush()
 
     provider = _active_llm_provider()
-    parsed = _parse_constraints(message)
-    food_request = bool(parsed["diet_mode"] or parsed["food_terms"] or parsed["dish_keyword"])
+    agent_message = _normalize_hinglish(message)
+    parsed = _parse_constraints(agent_message)
+    food_request = bool(parsed["diet_mode"] or parsed["food_terms"] or parsed["dish_keyword"] or _meal_period(agent_message)
+                        or re.search(r"\bbina\b", agent_message, re.I))
     if provider == "openai" and not food_request and not re.search(r"\b(order|add|buy|want|menu|browse|show|see|cart|swap|replace|remove|delete|make|change|preview|checkout|confirm|yes|proceed|approve|place|find|search|recommend|restaurants?|food|dishes|dish)\b", message, re.I) and _resolve_city(db, message, user.city) == user.city:
         try:
             reply, trace, memory = _run_openai_agent(db, user, session, message)
         except Exception:
-            reply, trace, memory = _run_deterministic_agent(db, user, session, message)
+            reply, trace, memory = _run_deterministic_agent(db, user, session, agent_message)
             provider = "deterministic-fallback"
     else:
-        reply, trace, memory = _run_deterministic_agent(db, user, session, message)
+        reply, trace, memory = _run_deterministic_agent(db, user, session, agent_message)
         if provider == "openai":
             provider = "deterministic"
 

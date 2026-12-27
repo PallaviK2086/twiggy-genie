@@ -25,6 +25,8 @@ import {
 import { api, ApiError } from './api'
 import { AuthPanel } from './components/AuthPanel'
 import { ExploreModal } from './components/ExploreModal'
+import { VoiceControls } from './components/VoiceControls'
+import { appendTranscript, orderStatusNotice } from './experience'
 import type {
   Cart,
   ChatMessage,
@@ -96,6 +98,7 @@ export default function App() {
   const [cart, setCart] = useState<Cart | null>(null)
   const [preview, setPreview] = useState<OrderPreview | null>(null)
   const [activeOrder, setActiveOrder] = useState<Order | null>(null)
+  const [orderNotice, setOrderNotice] = useState<string | null>(null)
   const [orders, setOrders] = useState<Order[]>([])
   const [rightTab, setRightTab] = useState<'cart' | 'orders'>('cart')
 
@@ -154,6 +157,8 @@ export default function App() {
     const timer = setInterval(async () => {
       try {
         const updated = await api.trackOrder(token, activeOrder.id)
+        const notice = orderStatusNotice(activeOrder, updated)
+        if (notice) setOrderNotice(notice)
         setActiveOrder(updated)
         setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)))
       } catch {
@@ -180,6 +185,7 @@ export default function App() {
     setCart(null)
     setOrders([])
     setActiveOrder(null)
+    setOrderNotice(null)
     setSessions([])
   }
 
@@ -783,6 +789,11 @@ export default function App() {
                 )
               })
             )}
+            {orderNotice && (
+              <div role="status" className="max-w-2xl rounded-xl bg-amber-50 border border-amber-200 px-4 py-2 text-sm text-amber-900">
+                {orderNotice}
+              </div>
+            )}
             <div ref={chatEndRef} />
           </div>
 
@@ -821,6 +832,10 @@ export default function App() {
                 placeholder="Ask Genie: e.g. Order something spicy under ₹300 in 30 mins..."
                 className="flex-1 px-3.5 py-2 text-sm bg-transparent focus:outline-none text-slate-900 placeholder:text-slate-400"
               />
+                <VoiceControls disabled={sending}
+                  reply={[...messages].reverse().find((m) => m.role === 'assistant' && m.content)?.content ?? ''}
+                  onTranscript={(text) => setInput((prev) => appendTranscript(prev, text))}
+                />
               <button
                 type="submit"
                 disabled={sending || !input.trim()}
