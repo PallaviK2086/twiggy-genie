@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+.env
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+evals/eval_twiggy.db
+data/twiggy_genie_v1.zip
+.DS_Store
+Thumbs.db
