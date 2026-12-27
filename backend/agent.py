@@ -592,6 +592,30 @@ def _run_deterministic_agent(
     from backend.models import Restaurant
     from backend.models import Dish
 
+    def change_cart(name, operation, **args):
+        # Cart edits can reuse an older dish, so search-time filtering alone
+        # does not cover them. Check the actual target before any mutation.
+        dish_id = args.get("dish_id")
+        if name == "update_cart_item" and args.get("quantity", 0) > 0:
+            item_id = args.get("item_id")
+            items_now = commerce_service.view_cart(db, user)["items"]
+            item = next((i for i in items_now if str(i["id"]) == str(item_id)), None)
+            if item is None:
+                item = next((i for i in items_now if i["dish_id"] == str(item_id).strip()), None)
+            dish_id = item["dish_id"] if item else None
+        dish = db.get(Dish, dish_id) if dish_id else None
+        if dish:
+            restrictions = memory.get("request_constraints") or {}
+            if not matches_food_request(dish.veg_type, dish.name, restrictions.get("diet_mode"), []):
+                raise GuardrailViolation("DIET_VIOLATION", "This dish conflicts with your requested diet.")
+            if restrictions.get("jain_requested") and not (dish.veg_type == "veg" and dish.jain_friendly):
+                raise GuardrailViolation("DIET_VIOLATION", "This dish is not Jain-friendly.")
+            allergens = list(user.allergens or []) + list(memory.get("request_allergens") or [])
+            ok, reason = is_dish_allergen_safe(dish, allergens)
+            if not ok:
+                raise GuardrailViolation("ALLERGEN_VIOLATION", reason or "This dish conflicts with your allergen exclusions.")
+        return runner.service_cart_change(name, operation, **args)
+
     pending_action = memory.pop("pending_cart_action", None)
     if pending_action and _is_explicit_confirmation(message):
         try:
@@ -609,9 +633,9 @@ def _run_deterministic_agent(
             if not dish or dish.price != pending_action.get("unit_price"):
                 return "The dish price changed. Please request the change again.", runner.trace, memory
             if op == "add":
-                cart = runner.service_cart_change("add_to_cart", commerce_service.add_to_cart, **args, budget_override_approved=True)
+                cart = change_cart("add_to_cart", commerce_service.add_to_cart, **args, budget_override_approved=True)
             elif op == "update":
-                cart = runner.service_cart_change("update_cart_item", commerce_service.update_cart_item, **args, budget_override_approved=True)
+                cart = change_cart("update_cart_item", commerce_service.update_cart_item, **args, budget_override_approved=True)
             else:
                 return "Please request the cart change again.", runner.trace, memory
             memory["budget_override_approved"] = True
@@ -679,9 +703,9 @@ def _run_deterministic_agent(
     def finish_change(operation, args):
         try:
             if operation == "add":
-                changed = runner.service_cart_change("add_to_cart", commerce_service.add_to_cart, **args)
+                changed = change_cart("add_to_cart", commerce_service.add_to_cart, **args)
             else:
-                changed = runner.service_cart_change("update_cart_item", commerce_service.update_cart_item, **args)
+                changed = change_cart("update_cart_item", commerce_service.update_cart_item, **args)
             memory["pending_confirmation_id"] = None
             memory["budget_override_approved"] = False
             memory["high_value_approved"] = False
@@ -734,7 +758,7 @@ def _run_deterministic_agent(
             return "No suitable safe alternative is available.", runner.trace, memory
         replacement = sorted(choices, key=lambda d: (-d["rating"], d["price"]))[0]
         try:
-            changed = runner.service_cart_change("replace_cart_item", commerce_service.replace_cart_item, item_id=target["id"],
+            changed = change_cart("replace_cart_item", commerce_service.replace_cart_item, item_id=target["id"],
                 dish_id=replacement["id"], quantity=target["quantity"])
         except GuardrailViolation as exc:
             return exc.message, runner.trace, memory
@@ -748,7 +772,7 @@ def _run_deterministic_agent(
     swap = memory.pop("suggested_swap", None)
     if swap and _is_explicit_confirmation(message):
         try:
-            changed = runner.service_cart_change("replace_cart_item", commerce_service.replace_cart_item, **swap)
+            changed = change_cart("replace_cart_item", commerce_service.replace_cart_item, **swap)
         except GuardrailViolation as exc:
             return exc.message, runner.trace, memory
         memory["pending_confirmation_id"] = None

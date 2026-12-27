@@ -201,12 +201,18 @@ Outputs:
 Latest saved evaluation (deterministic):
 
 - Cases: 40; distinct request texts: 13
-- Task success: 72.5% (29/40)
+- Task success: 85.0% (34/40)
 - Constraint violations: 0
-- Unevaluable cases: 8
-- Average MCP tool calls: 2.88
-- Average latency: 112.76 ms
-- LLM API cost (USD): $0.00
+- Unevaluable cases: 0
+- Average MCP tool calls: 2.92
+- Average latency: 85.88 ms
+- Actual LLM API cost in deterministic mode: $0.00
+
+Six official cases failed. Case 5 did not produce the expected high-value
+prompt. Cases 8, 15, 22, 29 and 36 did not produce the expected order preview.
+The separate [supplemental report](./evals/FOOD_REPORT.md) records 16/16
+successful cases, zero constraint violations, 5.5 average tool calls and
+132.48 ms average latency. Its deterministic LLM API cost was also $0.00.
 
 Run from the project root with the isolated evaluation database:
 
@@ -223,8 +229,9 @@ provider usage and matching pricing to estimate cost. For OpenAI, set
 `EVAL_INPUT_USD_PER_MILLION` and `EVAL_OUTPUT_USD_PER_MILLION` to the applicable
 rates. Missing usage or pricing produces N/A. The estimate uses aggregate input
 and output tokens and does not account for special cached-token discounts.
-Recommendation checks resolve the deterministic list format to catalogue rows.
-Ambiguous or unstructured recommendations are marked unevaluable.
+Recommendation checks resolve structured dish IDs to catalogue rows and check
+that the displayed recommendations match. Missing or invalid IDs are marked
+unevaluable.
 
 ---
 
@@ -296,6 +303,6 @@ AI assistance was used as a development aid. The project was reviewed and tested
 
 ## Latest Verification
 
-The complete local automated test suite passed: **91 tests passed**.
+See the test commands above for the automated suite.
 The original 40-case evaluation recorded 34/40 successful cases (85%) with zero constraint violations. A separate 16-case supplemental evaluation recorded 16/16 successful cases with zero constraint violations. These are separate evaluation sets.
 

@@ -196,3 +196,58 @@ def test_direct_mcp_search_combines_profile_and_request_filters(db_user):
     assert dishes
     assert all(d["veg_type"] == "veg" and d["spice_level"] >= 4 and d["price"] <= 280
                and not set(d["allergens"]) & {"peanut", "dairy", "gluten"} for d in dishes)
+
+
+def test_quantity_edit_respects_temporary_allergen_exclusion(db_user):
+    db, user = db_user
+    user.allergens = []
+    db.commit()
+    before = commerce.add_to_cart(db, user, "D2")
+    first = process_chat_message(db, user, "Show menu from Dosa House without dairy")
+    result = process_chat_message(db, user, "Make it two", first["session_id"])
+    assert "dairy" in result["reply"].lower()
+    assert result["cart"] == before
+    assert commerce.view_cart(db, user) == before
+
+
+def test_quantity_edit_respects_temporary_vegetarian_request(db_user):
+    db, user = db_user
+    user.diet = "nonveg"
+    user.allergens = []
+    db.add(Dish(id="D8", restaurant_id="R1", name="Chicken Dosa", price=100,
+                veg_type="nonveg", allergens=[], allergens_known=True))
+    db.commit()
+    before = commerce.add_to_cart(db, user, "D8")
+    first = process_chat_message(db, user, "Recommend vegetarian dishes")
+    result = process_chat_message(db, user, "Make it two", first["session_id"])
+    assert "diet" in result["reply"].lower()
+    assert commerce.view_cart(db, user) == before
+
+
+def test_quantity_edit_allows_compatible_dish(db_user):
+    db, user = db_user
+    user.budget = 1000
+    db.commit()
+    before = commerce.add_to_cart(db, user, "D1")
+    first = process_chat_message(db, user, "Show menu from Dosa House without dairy")
+    result = process_chat_message(db, user, "Make it two", first["session_id"])
+    assert result["cart"]["items"][0]["quantity"] == 2
+    assert result["cart"]["items"][0]["dish_id"] == before["items"][0]["dish_id"]
+
+
+def test_suggested_replacement_rechecks_temporary_exclusions(db_user):
+    from backend.models import ChatSession
+
+    db, user = db_user
+    user.allergens = []
+    db.commit()
+    before = commerce.add_to_cart(db, user, "D1")
+    first = process_chat_message(db, user, "Show menu from Dosa House without dairy")
+    session = db.get(ChatSession, first["session_id"])
+    session.memory_json = {**session.memory_json, "suggested_swap": {
+        "item_id": before["items"][0]["id"], "dish_id": "D2", "quantity": 1,
+    }}
+    db.commit()
+    result = process_chat_message(db, user, "Yes", first["session_id"])
+    assert "dairy" in result["reply"].lower()
+    assert commerce.view_cart(db, user) == before
