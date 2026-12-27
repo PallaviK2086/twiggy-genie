@@ -11,6 +11,7 @@ from backend.guardrails import (
     GuardrailViolation,
     is_dish_allergen_safe,
     is_dish_diet_safe,
+    matches_food_request,
     normalize_allergens,
     sanitize_untrusted_text,
 )
@@ -44,6 +45,8 @@ WORD_NUMBERS = {
     "nine": 9,
     "ten": 10,
 }
+
+NONVEG_RE = re.compile(r"\bnon[\s_-]*veg(?:etarian)?\b", re.I)
 
 CUISINE_KEYWORDS = {
     "south indian": "South Indian",
@@ -203,6 +206,16 @@ class ToolRunner:
 
 def _parse_constraints(text: str) -> dict[str, Any]:
     lower = text.lower()
+    nonveg_requested = bool(NONVEG_RE.search(lower))
+    without_nonveg = NONVEG_RE.sub(" ", lower)
+    veg_requested = bool(re.search(r"\bveg(?:etarian)?\b", without_nonveg))
+    food_terms = [term for term, pattern in (
+        ("chicken", r"\bchicken\b"), ("mutton", r"\bmutton\b"),
+        ("seafood", r"\bsea\s*food\b"), ("fish", r"\bfish\b"),
+        ("prawn", r"\bprawns?\b"),
+    ) if re.search(pattern, lower)]
+    if "seafood" in food_terms:
+        food_terms = [t for t in food_terms if t not in {"fish", "prawn"}]
     constraints: dict[str, Any] = {
         "max_total": None,
         "max_eta": None,
@@ -214,7 +227,9 @@ def _parse_constraints(text: str) -> dict[str, Any]:
         "restaurant_query": None,
         "extra_allergens": [],
         "jain_requested": "jain" in lower,
-        "veg_requested": bool(re.search(r"\bveg(?:etarian)?\b", lower)),
+        "veg_requested": veg_requested,
+        "diet_mode": "veg" if veg_requested or "jain" in lower else "nonveg" if nonveg_requested or food_terms else None,
+        "food_terms": food_terms,
         "dessert_requested": "dessert" in lower or "sweet" in lower,
     }
 
@@ -287,15 +302,45 @@ def _parse_constraints(text: str) -> dict[str, Any]:
             break
 
     for dkw in DISH_KEYWORDS:
-        if dkw in lower:
+        if dkw in without_nonveg:
             constraints["dish_keyword"] = dkw
             break
+
+    if food_terms:
+        constraints["cuisine"] = None
+        if len(food_terms) > 1 or "seafood" in food_terms:
+            constraints["dish_keyword"] = None
 
     m_rest = re.search(r"\bfrom\s+([a-z0-9\s]+?)(?:,|\.|$|\band\b|\bwhatever\b)", text, re.IGNORECASE)
     if m_rest:
         constraints["restaurant_query"] = m_rest.group(1).strip()
 
     return constraints
+
+
+def _merge_request_constraints(current: dict[str, Any], memory: dict[str, Any]) -> dict[str, Any]:
+    """Retain temporary search preferences until the user changes them."""
+    previous = dict(memory.get("request_constraints") or {})
+    if current["diet_mode"] and current["diet_mode"] != previous.get("diet_mode"):
+        for key in ("food_terms", "dish_keyword", "cuisine", "jain_requested"):
+            previous.pop(key, None)
+    if current["food_terms"] or current["dish_keyword"] or current["cuisine"]:
+        for key in ("food_terms", "dish_keyword", "cuisine"):
+            previous.pop(key, None)
+    if current["min_spice"] is not None or current["max_spice"] is not None:
+        previous.pop("min_spice", None)
+        previous.pop("max_spice", None)
+    keys = ("diet_mode", "food_terms", "dish_keyword", "cuisine", "jain_requested",
+            "max_total", "max_eta", "min_spice", "max_spice")
+    for key in keys:
+        value = current[key]
+        if value is not None and value != [] and value is not False:
+            previous[key] = value
+    memory["request_constraints"] = previous
+    merged = dict(current)
+    merged.update(previous)
+    merged["veg_requested"] = merged.get("diet_mode") == "veg"
+    return merged
 
 
 def _terse_dish_request(message: str) -> tuple[str, int | None] | None:
@@ -480,14 +525,18 @@ def _run_deterministic_agent(
         except GuardrailViolation as exc:
             return exc.message, runner.trace, memory
 
-    constraints = _parse_constraints(message)
+    constraints = _merge_request_constraints(_parse_constraints(message), memory)
     # Prefer an exact catalogue name over a generic keyword such as "dosa".
     from backend.models import Dish
+    name_search = NONVEG_RE.sub(" ", lower).strip()
     names = [name for (name,) in db.query(Dish.name).distinct().all()
-             if re.search(r"\b" + re.escape(name.lower()) + r"\b", lower)]
+             if re.search(r"\b" + re.escape(name.lower()) + r"\b", name_search)]
     if names and "menu" not in lower:
         constraints["dish_keyword"] = max(names, key=len).lower()
-    city = _resolve_city(db, message, user.city)
+    explicit_city = _resolve_city(db, message, "")
+    if explicit_city:
+        memory["request_city"] = explicit_city
+    city = explicit_city or memory.get("request_city") or user.city
     exclusions = set(normalize_allergens(memory.get("request_allergens", [])))
     exclusions.update(constraints["extra_allergens"])
     memory["request_allergens"] = sorted(exclusions)
@@ -496,6 +545,11 @@ def _run_deterministic_agent(
     items = cart["items"]
 
     def safe_dish(d):
+        if not d.get("allergens_known"):
+            return False
+        if not matches_food_request(d["veg_type"], d["name"], constraints.get("diet_mode"),
+                                    constraints.get("food_terms") or []):
+            return False
         if constraints["veg_requested"] and d["veg_type"] != "veg":
             return False
         if constraints["jain_requested"] and not (d["veg_type"] == "veg" and d["jain_friendly"]):
@@ -608,7 +662,7 @@ def _run_deterministic_agent(
             rest_query = re.sub(r"\s+menu$", "", rest_query, flags=re.I).strip()
         explicit_add = False
     if not explicit_add and not browse_menu and not any(
-        constraints.get(k) for k in ("cuisine", "dish_keyword", "max_total", "max_eta", "min_spice", "max_spice", "restaurant_query", "jain_requested", "dessert_requested")
+        constraints.get(k) for k in ("cuisine", "dish_keyword", "diet_mode", "food_terms", "max_total", "max_eta", "min_spice", "max_spice", "restaurant_query", "jain_requested", "dessert_requested")
     ) and city == user.city:
         return f"Could you tell me what you would like to find in {city}?", runner.trace, memory
 
@@ -682,6 +736,16 @@ def _run_deterministic_agent(
     candidates.sort(key=lambda d: (0 if not user.budget or _projected_total(d["price"] * qty) <= user.budget else 1,
                                    -d["rating"], d["eta_minutes"], d["price"]))
     chosen = candidates[0]
+    if items and not replace_requested:
+        different_restaurant = cart["restaurant"]["id"] != chosen["restaurant_id"]
+        different_diet = (constraints.get("diet_mode") == "nonveg" and any(
+            item["veg_type"] != "nonveg" for item in items
+        )) or (constraints.get("diet_mode") == "veg" and any(
+            item["veg_type"] != "veg" for item in items
+        ))
+        if different_restaurant or different_diet:
+            return ("Your existing cart conflicts with this request. Would you like to keep it, "
+                    "or explicitly replace the cart with the requested dish?"), runner.trace, memory
     if items and not replace_requested and not re.match(r"^\s*add\b", lower):
         return "Your cart already contains items. Please specify an item to update or remove, or explicitly request a cart replacement.", runner.trace, memory
     if items and not replace_requested and any(it["dish_id"] == chosen["id"] for it in items) and "another" not in lower:
@@ -1010,7 +1074,9 @@ def process_chat_message(
     db.flush()
 
     provider = _active_llm_provider()
-    if provider == "openai" and not re.search(r"\b(order|add|buy|want|menu|browse|show|see|cart|swap|replace|remove|delete|make|change|preview|checkout|confirm|yes|proceed|approve|place|find|search|recommend|restaurants?|food|dishes|dish)\b", message, re.I) and _resolve_city(db, message, user.city) == user.city:
+    parsed = _parse_constraints(message)
+    food_request = bool(parsed["diet_mode"] or parsed["food_terms"] or parsed["dish_keyword"])
+    if provider == "openai" and not food_request and not re.search(r"\b(order|add|buy|want|menu|browse|show|see|cart|swap|replace|remove|delete|make|change|preview|checkout|confirm|yes|proceed|approve|place|find|search|recommend|restaurants?|food|dishes|dish)\b", message, re.I) and _resolve_city(db, message, user.city) == user.city:
         try:
             reply, trace, memory = _run_openai_agent(db, user, session, message)
         except Exception:

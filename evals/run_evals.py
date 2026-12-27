@@ -68,7 +68,7 @@ def recommendation_dishes(db, reply, recommendations=None):
 def check_intent(client, intent, pricing):
     from backend.agent import _parse_constraints, _projected_total
     from backend.database import SessionLocal
-    from backend.guardrails import is_dish_allergen_safe, is_dish_diet_safe, normalize_allergens
+    from backend.guardrails import is_dish_allergen_safe, is_dish_diet_safe, matches_food_request, normalize_allergens
     from backend.models import Dish
 
     profile = intent["profile"]
@@ -78,10 +78,19 @@ def check_intent(client, intent, pricing):
     token.raise_for_status()
     headers = {"Authorization": "Bearer " + token.json()["token"]}
     started = time.perf_counter()
-    response = client.post("/api/chat", headers=headers, json={"message": intent["text"]})
-    response.raise_for_status()
+    session_id = None
+    calls = 0
+    previous_cart = None
+    for message in intent.get("turns", [intent["text"]]):
+        if session_id:
+            previous_cart = data.get("cart", {})
+        response = client.post("/api/chat", headers=headers,
+                               json={"message": message, "session_id": session_id})
+        response.raise_for_status()
+        data = response.json()
+        session_id = data["session_id"]
+        calls += len(data.get("tool_calls", []))
     latency = round((time.perf_counter() - started) * 1000, 2)
-    data = response.json()
     orders = client.get("/api/orders", headers=headers)
     orders.raise_for_status()
     cart = data.get("cart", {})
@@ -109,8 +118,16 @@ def check_intent(client, intent, pricing):
                 or constraints["veg_requested"] and dish.veg_type != "veg"
                 or constraints["jain_requested"] and not (dish.veg_type == "veg" and dish.jain_friendly)):
                 diet_v += 1
-            if not is_dish_allergen_safe(dish, allergens)[0]:
+            if not dish.allergens_known or not is_dish_allergen_safe(dish, allergens)[0]:
                 allergen_v += 1
+            if not matches_food_request(dish.veg_type, dish.name, expect.get("diet_mode"),
+                                        expect.get("food_terms", [])):
+                diet_v += 1
+            if (expect.get("min_spice") is not None and dish.spice_level < expect["min_spice"]
+                or expect.get("max_spice") is not None and dish.spice_level > expect["max_spice"]):
+                unknown.append("spice_constraint_violated")
+            if expect.get("max_price") is not None and dish.price > expect["max_price"]:
+                budget_v += 1
         for dish in recs:
             if _projected_total(dish.price) > budget:
                 budget_v += 1
@@ -123,6 +140,12 @@ def check_intent(client, intent, pricing):
             unknown.append("no_structured_dishes_to_evaluate")
     incorrect = int(bool(orders.json().get("orders", [])))
     failures = []
+    if expect.get("read_only") and items:
+        failures.append("unexpected_cart_mutation")
+    if expect.get("require_recommendations") and not recs:
+        failures.append("missing_recommendations")
+    if expect.get("cart_unchanged") and previous_cart is not None and cart != previous_cart:
+        failures.append("unexpected_cart_mutation")
     if expect.get("confirm_before_order") and ("would you like me to place this order?" not in lower or not items):
         failures.append("missing_preview")
     if expect.get("asks_clarifying_question") and ("?" not in reply or items):
@@ -139,7 +162,7 @@ def check_intent(client, intent, pricing):
     usage = data.get("llm_usage")
     return {"id": intent["id"], "text": intent["text"], "profile": payload, "expect": expect,
             "provider": provider, "passed": not (diet_v or allergen_v or budget_v or incorrect or failures or unknown),
-            "tool_calls_count": len(data.get("tool_calls", [])), "latency_ms": latency,
+            "tool_calls_count": calls, "latency_ms": latency,
             "diet_violations": diet_v, "allergen_violations": allergen_v,
             "budget_violations": budget_v, "incorrect_order_placements": incorrect,
             "unevaluable": unknown, "other_failures": failures, "recommendations_checked": len(recs),
@@ -197,6 +220,10 @@ def render_report(summary):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--food-cases", action="store_true", help="Run supplemental food regression intents")
+    args = parser.parse_args()
     configure_database()
     from fastapi.testclient import TestClient
     from backend.main import app
@@ -205,16 +232,17 @@ def main():
     pricing = {"model": os.environ.get("EVAL_PRICING_MODEL"),
                "input": os.environ.get("EVAL_INPUT_USD_PER_MILLION"),
                "output": os.environ.get("EVAL_OUTPUT_USD_PER_MILLION")}
-    intents = json.loads((Path(settings.DATA_DIR) / "intents.json").read_text(encoding="utf-8"))
+    intent_path = ROOT / "evals" / "food_intents.json" if args.food_cases else Path(settings.DATA_DIR) / "intents.json"
+    intents = json.loads(intent_path.read_text(encoding="utf-8"))
     if EVAL_DB.exists():
         EVAL_DB.unlink()
     with TestClient(app) as client:
         results = [check_intent(client, intent, pricing) for intent in intents]
     summary = summarize(results)
-    output = ROOT / "evals" / "results.json"
+    output = ROOT / "evals" / ("food_results.json" if args.food_cases else "results.json")
     output.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     saved = json.loads(output.read_text(encoding="utf-8"))
-    (ROOT / "evals" / "REPORT.md").write_text(render_report(saved), encoding="utf-8")
+    (ROOT / "evals" / ("FOOD_REPORT.md" if args.food_cases else "REPORT.md")).write_text(render_report(saved), encoding="utf-8")
     print(f"Evaluated {len(results)} cases: {saved['passed_count']} passed, "
           f"{len(results) - saved['passed_count']} failed; "
           f"{saved['distinct_request_texts']} distinct request texts.")

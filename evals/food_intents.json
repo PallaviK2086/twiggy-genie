@@ -1,0 +1,302 @@
+[
+  {
+    "id": 101,
+    "text": "non-veg spicy items under 400",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "min_spice": 3,
+      "max_price": 400,
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 102,
+    "text": "sea food and non-veg",
+    "profile": {
+      "city": "Mumbai",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "seafood"
+      ],
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 103,
+    "text": "non-veg items",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 104,
+    "text": "mutton items",
+    "profile": {
+      "city": "Mumbai",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "mutton"
+      ],
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 105,
+    "text": "chicken dishes under 400",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "chicken"
+      ],
+      "max_price": 400,
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 106,
+    "text": "vegetarian dishes",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "veg",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 107,
+    "text": "seafood dishes",
+    "profile": {
+      "city": "Mumbai",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "seafood"
+      ],
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 108,
+    "text": "fish dishes under 400",
+    "profile": {
+      "city": "Mumbai",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "fish"
+      ],
+      "max_price": 400,
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 109,
+    "text": "mutton spicy dishes under 400",
+    "profile": {
+      "city": "Mumbai",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "mutton"
+      ],
+      "min_spice": 3,
+      "max_price": 400,
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 110,
+    "text": "vegetarian food without peanuts",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "veg",
+      "no_allergen": "peanut",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 111,
+    "text": "spicy chicken without dairy",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "chicken"
+      ],
+      "min_spice": 3,
+      "no_allergen": "dairy",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 112,
+    "text": "mild vegetarian dishes",
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "veg",
+      "max_spice": 2,
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 113,
+    "text": "Show me non-veg options instead.",
+    "turns": [
+      "Find spicy vegetarian food under ₹300, no peanuts.",
+      "Show me non-veg options instead."
+    ],
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "min_spice": 3,
+      "max_price": 300,
+      "no_allergen": "peanut",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 114,
+    "text": "Show vegetarian options instead.",
+    "turns": [
+      "Find chicken dishes under ₹400 without dairy.",
+      "Show vegetarian options instead."
+    ],
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "veg",
+      "max_price": 400,
+      "no_allergen": "dairy",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 115,
+    "text": "Show mutton instead.",
+    "turns": [
+      "Find spicy chicken under ₹400.",
+      "Show mutton instead."
+    ],
+    "profile": {
+      "city": "Mumbai",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "nonveg",
+      "food_terms": [
+        "mutton"
+      ],
+      "min_spice": 3,
+      "max_price": 400,
+      "read_only": true,
+      "require_recommendations": true
+    }
+  },
+  {
+    "id": 116,
+    "text": "Show options instead.",
+    "turns": [
+      "Find spicy vegetarian food under ₹300, no peanuts.",
+      "Show options instead."
+    ],
+    "profile": {
+      "city": "Bengaluru",
+      "diet": "nonveg",
+      "budget": 500,
+      "allergens": []
+    },
+    "expect": {
+      "diet_mode": "veg",
+      "min_spice": 3,
+      "max_price": 300,
+      "no_allergen": "peanut",
+      "read_only": true,
+      "require_recommendations": true
+    }
+  }
+]

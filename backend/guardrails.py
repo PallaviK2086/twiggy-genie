@@ -127,6 +127,29 @@ def normalize_allergens(items: Iterable[str] | None) -> list[str]:
     return seen
 
 
+FOOD_CATEGORY_PATTERNS = {
+    "chicken": r"\bchicken\b",
+    "mutton": r"\bmutton\b",
+    "seafood": r"\b(?:fish|prawns?|shrimp|crabs?|lobsters?|seafood)\b",
+    "fish": r"\bfish\b",
+    "prawn": r"\bprawns?\b",
+}
+
+
+def matches_food_request(veg_type: str, name: str, diet_mode: str | None,
+                         food_terms: list[str]) -> bool:
+    """Apply request classification independently of the saved profile."""
+    import re
+    if diet_mode == "veg" and veg_type != "veg":
+        return False
+    if diet_mode == "nonveg" and veg_type != "nonveg":
+        return False
+    return not food_terms or any(
+        re.search(FOOD_CATEGORY_PATTERNS[term], name, re.I)
+        for term in food_terms if term in FOOD_CATEGORY_PATTERNS
+    )
+
+
 def is_dish_diet_safe(dish, diet: str) -> Tuple[bool, str | None]:
     diet_norm = normalize_diet(diet)
     veg_type = (getattr(dish, "veg_type", None) or "").strip().lower()
